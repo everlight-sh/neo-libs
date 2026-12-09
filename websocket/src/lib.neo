@@ -4,6 +4,8 @@ import "std:json"
 import "std:vec"
 import "std:random"
 import "std:http_client"
+import "std:reactor"
+import "std:arena"
 
 type WSFrame = { ok:bool,complete:bool,fin:bool,opcode:i64,payload:Arr u8 _,used:i64 }
 type WSEvent = { opcode:i64,payload:Arr u8 _ }
@@ -100,7 +102,7 @@ type WSRead<C> = { state:WSLive<C>,event:WSEvent,has_event:bool,closed:bool,ok:b
 private fn ws_live_error<C>(move state:WSLive<C>,code:i64,message:Arr u8 _) -> WSLive<C>
   = state with { ok=false,error=Error { code=code,message=message,position=0 } }
 private effect(net,time,process) fn ws_live_write<C>(move state:WSLive<C>,opcode:i64,payload:Arr u8 _,deadline:i64) -> WSLive<C>
-  = let encoded=websocket_client_frame(opcode,payload) in if !encoded.ok then ws_live_error(state,encoded.error.code,encoded.error.message) else
+  = let encoded=if state.decoder.server then websocket_encode(opcode,true,payload,false,"") else websocket_client_frame(opcode,payload) in if !encoded.ok then ws_live_error(state,encoded.error.code,encoded.error.message) else
     let write=state.io.write in let sent=write(state.io.context,encoded.value,deadline) in
     if !sent.ok then ws_live_error(state,sent.error.code,sent.error.message) else
     if sent.value!=len(encoded.value) then ws_live_error(state,5,"short WebSocket transport write") else state with { close_sent=state.close_sent || opcode==8 }
@@ -143,3 +145,241 @@ effect(net,time,process) fn websocket_next_io<C>(move state:WSLive<C>,deadline:i
     let has_event=ready.ok && ready.cursor<vec_len(ready.pending) in
     WSRead::<C> { state=if has_event then ready with { cursor=ready.cursor+1 } else ready,event=if has_event then ws_event_at(ready.pending,ready.cursor) else WSEvent { opcode=0,payload="" },
       has_event=has_event,closed=ready.decoder.closed && ready.close_sent && !has_event,ok=ready.ok,error=ready.error }
+
+; ---- The server side ----
+;
+; websocket_request_parse and websocket_response are the pure handshake.
+; websocket_offer_io reads a client's upgrade request from any transport (plain
+; or TLS); the application looks at the path, origin and offered subprotocols,
+; then answers with websocket_accept_io, which returns the same live state the
+; client side uses (websocket_send_io, websocket_next_io; frames go out
+; unmasked and must arrive masked), or with websocket_refuse_io.
+;
+; path, host and key are the request's; origin is empty when absent; protocols
+; is the offered list as sent, comma separated. used counts the request's bytes.
+type WSRequest = { ok:bool,path:Arr u8 _,host:Arr u8 _,key:Arr u8 _,origin:Arr u8 _,protocols:Arr u8 _,used:i64 }
+private type WSField = { count:i64,value:Arr u8 _ }
+private fn ws_field(head:Arr u8 n,name:Arr u8 _) -> WSField
+  = loop(at=http_line_end(head,0)+2,found=WSField { count=0,value="" }) while at>=2 && at<n next(
+      let end=http_line_end(head,at) in if end<at then n else end+2,
+      let end=http_line_end(head,at) in let line=str_slice(head,at,if end<at then n else end) in let colon=str_find(line,":") in
+      if !colon.present || !str_equal(http_lower(str_slice(line,0,colon.value)),name) then found else
+        let value=str_trim(str_slice(line,colon.value+1,len(line))) in
+        WSField { count=found.count+1,value=if found.count==0 then value else concat(found.value,", ",value) }) yield found
+private fn ws_head_valid(head:Arr u8 n) -> bool
+  = loop(at=http_line_end(head,0)+2,valid=true) while valid && at>=2 && at<n next(
+      let end=http_line_end(head,at) in if end<at then n else end+2,
+      let end=http_line_end(head,at) in let line=str_slice(head,at,if end<at then n else end) in let colon=str_find(line,":") in
+      end>=at && colon.present && http_token(str_slice(line,0,colon.value)) && http_field_value(str_slice(line,colon.value+1,len(line)))) yield valid
+fn websocket_request_parse(wire:Arr u8 n) -> WSRequest
+  = let none=WSRequest { ok=false,path="",host="",key="",origin="",protocols="",used=0 } in
+    let boundary=str_find(wire,"\r\n\r\n") in if !boundary.present || boundary.value>16384 then none else
+    let head=str_slice(wire,0,boundary.value+2) in let first=http_line_end(head,0) in
+    let line=str_slice(head,0,if first<0 then 0 else first) in let size=len(line) in
+    if size<14 || !str_starts(line,"GET ") || !str_equal(str_slice(line,size-9,size)," HTTP/1.1") then none else
+    let path=str_slice(line,4,size-9) in
+    let host=ws_field(head,"host") in let upgrade=ws_field(head,"upgrade") in let connection=ws_field(head,"connection") in
+    let key=ws_field(head,"sec-websocket-key") in let version=ws_field(head,"sec-websocket-version") in
+    let origin=ws_field(head,"origin") in let protocols=ws_field(head,"sec-websocket-protocol") in
+    if !http_request_target(path) || !ws_head_valid(head) || host.count!=1 || len(host.value)==0 || upgrade.count!=1 || !ws_header_token(upgrade.value,"websocket") ||
+       connection.count<1 || !ws_header_token(connection.value,"upgrade") || key.count!=1 || !websocket_accept(key.value).ok ||
+       version.count!=1 || !str_equal(version.value,"13") || origin.count>1 ||
+       ws_field(head,"content-length").count!=0 || ws_field(head,"transfer-encoding").count!=0 then none else
+      WSRequest { ok=true,path=path,host=host.value,key=key.value,origin=origin.value,protocols=protocols.value,used=boundary.value+4 }
+; True when the client offered this subprotocol.
+fn websocket_offered(request:WSRequest,protocol:Arr u8 n) -> bool
+  = n>0 && http_token(protocol) && loop(at=0,found=false) while !found && at<=len(request.protocols) next(
+      let comma=str_find(str_slice(request.protocols,at,len(request.protocols)),",") in if comma.present then at+comma.value+1 else len(request.protocols)+1,
+      let comma=str_find(str_slice(request.protocols,at,len(request.protocols)),",") in
+      str_equal(str_trim(str_slice(request.protocols,at,if comma.present then at+comma.value else len(request.protocols))),protocol)) yield found
+; The 101 answer. protocol is empty or one the client offered.
+fn websocket_response(request:WSRequest,protocol:Arr u8 n,headers:Arr HttpHeader h) -> BytesResult
+  = let accept=websocket_accept(request.key) in let extra=http_headers_encode(headers) in
+    let reserved=loop(i=0,found=false) while !found && i<h next(i+1,check i>=0 && i<h in str_starts(http_lower(headers[i].name),"sec-websocket-")) yield found in
+    if !request.ok || !accept.ok || !extra.ok || reserved || n>0 && !websocket_offered(request,protocol) then bytes_error(22,"invalid WebSocket answer",0) else
+    bytes_ok(concat("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",accept.value,"\r\n",
+      if n>0 then concat("Sec-WebSocket-Protocol: ",protocol,"\r\n") else "",extra.value,"\r\n"))
+; A refusal: 400, 403, 404, 426 (which names version 13) or 503.
+fn websocket_refusal(status:i64) -> Arr u8 _
+  = concat("HTTP/1.1 ",if status==403 then "403 Forbidden" else if status==404 then "404 Not Found" else if status==426 then "426 Upgrade Required\r\nSec-WebSocket-Version: 13" else
+      if status==503 then "503 Service Unavailable" else "400 Bad Request","\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+
+; rest: bytes the client sent after its request (it may not wait for the answer).
+type WSOffer = { ok:bool,request:WSRequest,rest:Arr u8 _,error:Error }
+effect(net,time,process) fn websocket_offer_io<C>(io:HttpIO<C>,deadline:i64) -> WSOffer
+  = let read=io.read in
+    let wire=loop(result=bytes_ok("")) while result.ok && !str_find(result.value,"\r\n\r\n").present next(
+      if len(result.value)>16384 then bytes_error(27,"WebSocket upgrade headers exceed limit",0) else
+      let part=read(io.context,deadline) in if !part.ok then part else if len(part.value)==0 then bytes_error(1006,"EOF during WebSocket upgrade",0) else
+      if len(part.value)>33554460 then bytes_error(27,"WebSocket transport chunk exceeds limit",0) else bytes_ok(concat(result.value,part.value))) yield result in
+    if !wire.ok then WSOffer { ok=false,request=websocket_request_parse(""),rest="",error=wire.error } else
+    let request=websocket_request_parse(wire.value) in
+    WSOffer { ok=request.ok,request=request,rest=if request.ok then str_slice(wire.value,request.used,len(wire.value)) else "",
+      error=if request.ok then no_error() else Error { code=71,message="not a WebSocket upgrade request",position=0 } }
+effect(net,time,process) fn websocket_accept_io<C>(io:HttpIO<C>,offer:WSOffer,protocol:Arr u8 _,headers:Arr HttpHeader _,limit:i64,deadline:i64) -> WSLive<C>
+  = let initial=WSLive::<C> { io=io,decoder=websocket_new(true,limit),pending=vec_empty::<WSEvent>(),cursor=0,close_sent=false,ok=true,error=no_error() } in
+    if initial.decoder.failed then ws_live_error(initial,22,"invalid WebSocket receive limit") else
+    if !offer.ok then ws_live_error(initial,71,"not a WebSocket upgrade request") else
+    let answer=websocket_response(offer.request,protocol,headers) in if !answer.ok then ws_live_error(initial,answer.error.code,answer.error.message) else
+    let write=io.write in let sent=write(io.context,answer.value,deadline) in
+    if !sent.ok then ws_live_error(initial,sent.error.code,sent.error.message) else
+    if sent.value!=len(answer.value) then ws_live_error(initial,5,"short WebSocket handshake write") else ws_live_feed(initial,offer.rest,deadline)
+effect(net,time,process) fn websocket_refuse_io<C>(io:HttpIO<C>,status:i64,deadline:i64) -> IntResult
+  = let write=io.write in write(io.context,websocket_refusal(status),deadline)
+
+; ---- Many clients on one listener ----
+;
+; A hub serves every client of a plain TCP listener from one task, without
+; blocking on any of them: websocket_hub_turn waits until something is ready
+; (or the deadline), accepts, reads, answers handshakes, pings and closes,
+; writes what is queued, and returns what happened. The application reacts and
+; queues its own messages with websocket_hub_send or websocket_hub_broadcast,
+; which never block: bytes a client is slow to take wait in its queue, and a
+; client whose queue passes `backlog` is closed (1008).
+;
+; For TLS, put a terminating proxy in front or serve each connection with
+; websocket_accept_io over a TLS transport.
+;
+; kind 1: a client finished its handshake (payload: the request path).
+; kind 2: a message (opcode 1 text, 2 binary). kind 3: the client is gone
+; (opcode: the close code it sent, 1005 for none, 1006 when the connection just
+; ended). Every kind 1 is followed, eventually, by exactly one kind 3.
+type WSHubEvent = { id:i64,kind:i64,opcode:i64,payload:Arr u8 _ }
+private type WSPeer = { id:i64,socket:Ref<Socket>,decoder:WebSocket,head:Arr u8 _,open:bool,queue:Arr u8 _,closing:bool,finished:bool,gone:bool,code:i64,since:i64 }
+; capacity: clients at once (the arena must have room for as many). limit: the
+; largest message. backlog: queued bytes per client. patience: milliseconds a
+; client has to finish its handshake, or to answer a close.
+sealed type WSHub = { peers:Vec<WSPeer>,next_id:i64,capacity:i64,limit:i64,backlog:i64,patience:i64 }
+type WSHubTurn = { hub:WSHub,events:Vec<WSHubEvent>,ok:bool,error:Error }
+type WSHubSent = { hub:WSHub,ok:bool }
+fn websocket_hub(capacity:i64,limit:i64) -> WSHub
+  = check capacity>=1 && capacity<=4000 && limit>=1 && limit<=16777216 in
+    WSHub { peers=vec_empty::<WSPeer>(),next_id=1,capacity=capacity,limit=limit,backlog=limit+1048576,patience=10000 }
+fn websocket_hub_patience(move hub:WSHub,milliseconds:i64) -> WSHub = hub with { patience=if milliseconds<1 then 1 else milliseconds }
+fn websocket_hub_backlog(move hub:WSHub,bytes:i64) -> WSHub = hub with { backlog=if bytes<1 then 1 else bytes }
+; Clients connected, handshake finished or not.
+fn websocket_hub_count(borrow hub:WSHub) -> i64 = vec_len(hub.peers)
+private fn ws_hub_index(borrow hub:WSHub,id:i64) -> i64
+  = loop(i=0,found= -1) while found<0 && i<vec_len(hub.peers) next(i+1,match vec_get(hub.peers,i) { None => -1,Some(peer) => if peer.id==id then i else -1 }) yield found
+private fn ws_close_payload(code:i64) -> Arr u8 _ = arr(i in 0..2) u8(if i==0 then bit_and(shift_right(code,8),255) else bit_and(code,255))
+private fn ws_server_frame(opcode:i64,payload:Arr u8 _) -> Arr u8 _
+  = let encoded=websocket_encode(opcode,true,payload,false,"") in if encoded.ok then encoded.value else ""
+; Starts the close from this side: the client has `patience` to answer.
+private fn ws_peer_close(move peer:WSPeer,code:i64,now:i64) -> WSPeer
+  = if peer.closing || peer.gone then peer else
+    if !peer.open then peer with { gone=true } else
+      peer with { queue=concat(peer.queue,ws_server_frame(8,ws_close_payload(code))),closing=true,since=now }
+private fn ws_peer_queue(move peer:WSPeer,frame:Arr u8 _,backlog:i64,now:i64) -> WSPeer
+  = if !peer.open || peer.closing || peer.gone then peer else
+    if len(peer.queue)+len(frame)>backlog then ws_peer_close(peer,1008,now) else peer with { queue=concat(peer.queue,frame) }
+; Queues one message for one client. False: no such client, it is closing, or the message is invalid.
+fn websocket_hub_send(move hub:WSHub,id:i64,opcode:i64,payload:Arr u8 n) -> WSHubSent
+  = let at=ws_hub_index(hub,id) in let frame=if opcode==1 || opcode==2 || opcode==9 then websocket_encode(opcode,true,payload,false,"") else bytes_error(22,"invalid WebSocket message",0) in
+    if at<0 || !frame.ok then WSHubSent { hub=hub,ok=false } else
+    match vec_get(hub.peers,at) { None => WSHubSent { hub=hub,ok=false },Some(peer) =>
+      let usable=peer.open && !peer.closing && !peer.gone in
+      let queued=ws_peer_queue(peer,frame.value,hub.backlog,peer.since) in
+      WSHubSent { ok=usable && !queued.closing,hub=hub with { peers=vec_set(hub.peers,at,queued) } } }
+; Queues one message for every client whose handshake is finished.
+fn websocket_hub_broadcast(move hub:WSHub,opcode:i64,payload:Arr u8 n) -> WSHub
+  = let frame=if opcode==1 || opcode==2 then websocket_encode(opcode,true,payload,false,"") else bytes_error(22,"invalid WebSocket message",0) in
+    if !frame.ok then hub else
+    let peers=loop(i=0,peers=hub.peers) while i<vec_len(peers) next(i+1,
+      match vec_get(peers,i) { None => peers,Some(peer) => vec_set(peers,i,ws_peer_queue(peer,frame.value,hub.backlog,peer.since)) }) yield peers in
+    hub with { peers=peers }
+; Closes one client with a close code (1000 normal, 1001 going away, ...).
+effect(time) fn websocket_hub_close(move hub:WSHub,id:i64,code:i64) -> WSHub
+  = let at=ws_hub_index(hub,id) in let now=monotonic_ms() in if at<0 then hub else
+    match vec_get(hub.peers,at) { None => hub,Some(peer) => hub with { peers=vec_set(hub.peers,at,ws_peer_close(peer,code,if now.ok then now.value else peer.since)) } }
+; Drops every connection at once, without close handshakes.
+effect(fs,net,process) fn websocket_hub_shutdown(move hub:WSHub) -> WSHub
+  = let done=loop(i=0) while i<vec_len(hub.peers) next(let released=match vec_get(hub.peers,i) { None => noop(),Some(peer) => ref_release(peer.socket) } in i+1) yield i in
+    hub with { peers=vec_empty::<WSPeer>() }
+
+private type WSPeerWork = { peer:WSPeer,events:Vec<WSHubEvent> }
+; What a client's frames mean for the hub.
+private fn ws_peer_frames(move work:WSPeerWork,frames:Vec<WSEvent>,now:i64) -> WSPeerWork
+  = loop(i=0,work=work) while i<vec_len(frames) next(i+1,
+      let frame=ws_event_at(frames,i) in let peer=work.peer in
+      if frame.opcode==9 then work with { peer=if peer.closing then peer else peer with { queue=concat(peer.queue,ws_server_frame(10,frame.payload)) } } else
+      if frame.opcode==8 then
+        let code=if len(frame.payload)>=2 then str_byte(frame.payload,0)*256+str_byte(frame.payload,1) else 1005 in
+        work with { peer=if peer.closing then peer with { finished=true,code=code } else
+          peer with { queue=concat(peer.queue,ws_server_frame(8,frame.payload)),closing=true,finished=true,code=code,since=now } } else
+      if frame.opcode==1 || frame.opcode==2 then
+        if peer.closing then work else work with { events=vec_push(work.events,WSHubEvent { id=peer.id,kind=2,opcode=frame.opcode,payload=frame.payload }) } else work) yield work
+private fn ws_peer_fed(move work:WSPeerWork,bytes:Arr u8 _,now:i64) -> WSPeerWork
+  = if len(bytes)==0 then work else
+    let fed=websocket_feed(work.peer.decoder,bytes) in
+    if !fed.ok then work with { peer=ws_peer_close(work.peer with { decoder=fed.state },1002,now) with { finished=true } } else
+      ws_peer_frames(work with { peer=work.peer with { decoder=fed.state } },fed.events,now)
+; Bytes from a client: its handshake first, frames after.
+private fn ws_peer_bytes(move work:WSPeerWork,bytes:Arr u8 _,now:i64) -> WSPeerWork
+  = let peer=work.peer in if peer.open then ws_peer_fed(work,bytes,now) else
+    let head=concat(peer.head,bytes) in
+    if !str_find(head,"\r\n\r\n").present then
+      if len(head)>16384 then work with { peer=peer with { head="",queue=websocket_refusal(400),closing=true,finished=true,since=now } } else work with { peer=peer with { head=head } } else
+    let request=websocket_request_parse(head) in let answer=websocket_response(request,"",arr(i in 0..0) HttpHeader { name="",value="" }) in
+    if !request.ok || !answer.ok then
+      let upgrade=ws_field(str_slice(head,0,str_find(head,"\r\n\r\n").value+2),"sec-websocket-version") in
+      work with { peer=peer with { head="",queue=websocket_refusal(if upgrade.count==1 && !str_equal(upgrade.value,"13") then 426 else 400),closing=true,finished=true,since=now } } else
+    ws_peer_fed(WSPeerWork { peer=peer with { head="",open=true,queue=answer.value,since=now },
+      events=vec_push(work.events,WSHubEvent { id=peer.id,kind=1,opcode=0,payload=request.path }) },str_slice(head,request.used,len(head)),now)
+private type WSReading = { work:WSPeerWork,more:bool }
+private effect(net,process) fn ws_peer_read_step(move work:WSPeerWork,now:i64) -> WSReading
+  = let chunk=socket_try_read(borrow_ref(work.peer.socket),65536) in
+    if !chunk.ok then WSReading { more=false,work=if chunk.error.code==rt_again() || chunk.error.code==4 then work else work with { peer=work.peer with { gone=true } } } else
+    if len(chunk.value)==0 then WSReading { more=false,work=work with { peer=work.peer with { gone=true } } } else
+      let fed=ws_peer_bytes(work,chunk.value,now) in WSReading { more=!fed.peer.finished && !fed.peer.gone && len(chunk.value)==65536,work=fed }
+; Reads what a ready client has sent, a bounded amount per turn.
+private effect(net,process) fn ws_peer_read(move work:WSPeerWork,now:i64) -> WSPeerWork
+  = loop(state=WSReading { work=work,more=true },rounds=0) while state.more && rounds<8 next(ws_peer_read_step(state.work,now),rounds+1) yield state.work
+; Writes as much of a client's queue as it takes now.
+private effect(net,process) fn ws_peer_write(move peer:WSPeer) -> WSPeer
+  = if peer.gone || len(peer.queue)==0 then peer else
+    let sent=socket_try_write(borrow_ref(peer.socket),peer.queue,0) in
+    if !sent.ok then (if sent.error.code==rt_again() || sent.error.code==4 then peer else peer with { gone=true }) else
+      peer with { queue=str_slice(peer.queue,sent.value,len(peer.queue)) }
+private type WSAccepting = { hub:WSHub,more:bool }
+private effect(fs,net,process) fn ws_hub_accept_one(arena:Arena,listener:Listener,move hub:WSHub,now:i64) -> WSAccepting
+  = using socket=listener_try_accept(listener) in let status=socket_status(socket) in let reference=adopt(socket,arena) in
+    if !status.ok then let closed=ref_release(reference) in WSAccepting { hub=hub,more=false } else
+      WSAccepting { more=true,hub=hub with { next_id=hub.next_id+1,peers=vec_push(hub.peers,WSPeer { id=hub.next_id,socket=reference,decoder=websocket_new(true,hub.limit),head="",open=false,queue="",
+        closing=false,finished=false,gone=false,code=1006,since=now }) } }
+private effect(fs,net,process) fn ws_hub_accept(arena:Arena,listener:Listener,move hub:WSHub,now:i64) -> WSHub
+  = loop(state=WSAccepting { hub=hub,more=true }) while state.more && vec_len(state.hub.peers)<state.hub.capacity next(ws_hub_accept_one(arena,listener,state.hub,now)) yield state.hub
+private type WSHubWork = { hub:WSHub,events:Vec<WSHubEvent>,accept:bool }
+private effect(net,process) fn ws_hub_ready(move work:WSHubWork,ready:Ready,now:i64) -> WSHubWork
+  = if ready.key==0 then work with { accept=true } else
+    let at=ws_hub_index(work.hub,ready.key) in if at<0 || !(ready.readable || ready.closed) then work else
+    match vec_get(work.hub.peers,at) { None => work,Some(peer) =>
+      let read=ws_peer_read(WSPeerWork { peer=peer,events=work.events },now) in
+      work with { hub=work.hub with { peers=vec_set(work.hub.peers,at,read.peer) },events=read.events } }
+private type WSSweep = { kept:Vec<WSPeer>,events:Vec<WSHubEvent> }
+; After a turn's reads: writes the client's queue, and lets go of a client that
+; is gone, has finished closing, or has run out of patience.
+private effect(fs,net,process) fn ws_hub_settle(move sweep:WSSweep,move peer:WSPeer,now:i64,patience:i64) -> WSSweep
+  = let peer=ws_peer_write(peer) in
+    let leave=peer.gone || peer.closing && peer.finished && len(peer.queue)==0 || (!peer.open || peer.closing) && now-peer.since>patience in
+    if !leave then sweep with { kept=vec_push(sweep.kept,peer) } else
+      let released=ref_release(peer.socket) in
+      if peer.open then sweep with { events=vec_push(sweep.events,WSHubEvent { id=peer.id,kind=3,opcode=peer.code,payload="" }) } else sweep
+; One turn of the hub: see the notes above. ok is false only when the wait
+; itself failed (error 125 when cancelled); clients' failures are events.
+effect(fs,net,time,process) fn websocket_hub_turn(arena:Arena,listener:Listener,move hub:WSHub,deadline:i64,cancellation:Cancellation) -> WSHubTurn
+  = let count=vec_len(hub.peers) in let size=if count<hub.capacity then count+1 else count in check size>=0 in
+    let wanted=loop(i=0,out=vec_empty::<Interest>()) while i<count next(i+1,match vec_get(hub.peers,i) { None => out,
+      Some(peer) => vec_push(out,socket_interest(borrow_ref(peer.socket),if len(peer.queue)>0 then 5 else 1,peer.id)) }) yield out in
+    let interests=arr(i in 0..size) match vec_get(wanted,i) { None => listener_interest(listener,0),Some(interest) => interest } in
+    let wake=loop(i=0,wake=deadline) while i<count next(i+1,match vec_get(hub.peers,i) { None => wake,
+      Some(peer) => if (!peer.open || peer.closing) && peer.since+hub.patience+1<wake then peer.since+hub.patience+1 else wake }) yield wake in
+    let ready=reactor_wait(interests,if wake<0 then 0 else wake,cancellation) in
+    if !ready.ok then WSHubTurn { hub=hub,events=vec_empty::<WSHubEvent>(),ok=false,error=ready.error } else
+    let clock=monotonic_ms() in let now=if clock.ok then clock.value else deadline in
+    let patience=hub.patience in
+    let read=loop(i=0,work=WSHubWork { hub=hub,events=vec_empty::<WSHubEvent>(),accept=false }) while i<vec_len(ready.events) next(i+1,
+      match vec_get(ready.events,i) { None => work,Some(event) => ws_hub_ready(work,event,now) }) yield work in
+    let hub=if read.accept then ws_hub_accept(arena,listener,read.hub,now) else read.hub in
+    let swept=loop(i=0,sweep=WSSweep { kept=vec_empty::<WSPeer>(),events=read.events }) while i<vec_len(hub.peers) next(i+1,
+      match vec_get(hub.peers,i) { None => sweep,Some(peer) => ws_hub_settle(sweep,peer,now,patience) }) yield sweep in
+    WSHubTurn { hub=hub with { peers=swept.kept },events=swept.events,ok=true,error=no_error() }

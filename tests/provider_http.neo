@@ -1,0 +1,22 @@
+import "std:vec"
+import "pkg:providers" as provider
+import "std:https_client"
+import "std:arena"
+import "std:json"
+import "std:io"
+import "std:debug"
+; provider_http PORT PROVIDER: posts one request to a local peer and prints the
+; kinds of the events the shared streaming driver returns.
+private fn kinds(events:Vec<provider::ProviderEvent>) -> Arr u8 _
+  = loop(j=0,out="") while j<vec_len(events) next(j+1,match vec_get(events,j) { None => out,Some(item) => concat(out,item.kind,if len(item.text)>0 then concat("=",item.text) else ""," ") }) yield out
+private effect(fs,net,time,process) fn exercise(port:i64,which:i64) -> Arr u8 _
+  = using arena=new_arena(4) in let timer=deadline_after(5000) in using socket=tcp_connect("127.0.0.1",port,timer.value) in
+    let status=socket_status(socket) in check status.ok in let socket_ref=adopt(socket,arena) in
+    let history=json_parse("[{\"role\":\"user\",\"content\":\"Hi\"}]").value in let none=json_parse("[]").value in let plain=json_parse("{}").value in
+    let body=if which==2 then provider::messages_request("claude-opus-5-5",64000,"",history,none,plain) else provider::chat_request("some-model",history,none,plain) in check body.ok in
+    let started=provider::provider_http_start(http_socket_transport(socket_ref),which,"localhost",if which==2 then "/v1/messages" else "/v1/chat/completions",body.value,
+      if which==2 then provider::messages_headers("test-key") else provider::chat_headers("test-key"),timer.value) in
+    let final=loop(state=started,out="") while state.ok && !state.done next(provider::provider_http_read(state,timer.value),concat(out,kinds(state.events))) yield concat(out,kinds(state.events),if state.ok then "ok" else concat("error ",int_text(state.error.code))) in final
+effect(fs,net,env,time,process) fn main() -> unit
+  = let baseline=live_resources() in let text=exercise(int_parse(cli_arg(1).value).value,int_parse(cli_arg(2).value).value) in
+    let live=live_resources() in check live==baseline in let out=print_out(concat(text,"\n")) in noop()

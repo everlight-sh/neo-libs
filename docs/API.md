@@ -26,6 +26,22 @@ updated client state and an explicit success/error result. JSON null is a valid
 successful result. `mcp_take_notifications` drains retained notifications.
 Remote error objects are retained separately from transport errors.
 
+Over HTTP (Streamable HTTP, revisions 2025-06-18 and 2025-03-26) the same
+calls are `mcp_http_new(url,roots,headers)`, `mcp_http_initialize`,
+`mcp_http_tools_list`, `mcp_http_tools_call`, `mcp_http_request`,
+`mcp_http_notify`, `mcp_http_take_notifications` and `mcp_http_close`; each takes
+the arena that owns the connection. Every message is a POST; the answer is
+read as JSON or as an event stream, up to the response. The session id and the
+negotiated protocol version go with every later message, and `mcp_http_close`
+ends the session with DELETE. A ping the server sends inside a stream is
+answered on a second connection; other server requests get "Method not
+supported". `error.code` 2 means the server no longer knows the session
+(initialize again) and 13 that it wants credentials, which go in `headers`.
+The connection is kept between messages and replaced after 10 s idle, after a
+stream the server leaves open, or when the server closes it; a request is
+never sent twice. Not supported: the GET stream for messages the server sends
+on its own, resumption, the older HTTP+SSE transport and an OAuth flow.
+
 MCP frames are newline-delimited and bounded to 1 MiB. At most 64 notifications
 can be retained and 256 interleaved messages processed for one response. Stderr
 is drained during both blocked reads and writes. Initialization negotiates the
@@ -38,6 +54,31 @@ execution; a completed response is required before a tool is marked ready.
 Opaque completed items, including encrypted reasoning, survive continuation.
 Limits: 32 calls, 128 KiB arguments per call, 1 MiB accumulated text. Stream
 sequence and response identity checks reject corrupt/inconsistent input.
+Two more decoders produce the same events (`created`, `text`, `thinking`,
+`tool_start`, `tool_delta`, `item_done`, `tool_ready`, `completed`):
+
+- Anthropic Messages: `messages_new`, `messages_event`, `messages_request(model,
+  max_tokens, system, messages, tools, options)`, `messages_headers(key)`,
+  `messages_assistant`, `messages_tool_result(id, output, failed)`,
+  `messages_continue(messages, state, results)`, `messages_stop_reason`. Every
+  finished content block is kept as sent, thinking blocks with their signatures
+  and redacted thinking included, so the assistant turn goes back unchanged.
+  `completed` carries the stop reason; tools are marked ready only after
+  `tool_use`, never after `max_tokens` or `refusal`. Tool input is parsed
+  strictly and must be an object; validate it against the tool's schema before
+  running the tool. Limits: 64 blocks, 32 calls, 1 MiB input per call, 1 MiB
+  text and thinking.
+- Chat completions (OpenAI and compatible servers): `chat_new`, `chat_event`,
+  `chat_request(model, messages, tools, options)`, `chat_headers(key)`,
+  `chat_assistant`, `chat_tool_result`, `chat_continue`, `chat_finish_reason`.
+  The stream must end with `[DONE]`; tools are marked ready only then, and not
+  after `length` or `content_filter`. Only the first choice is read.
+
+`provider_http_start(io, provider, host, path, body, headers, deadline)` and
+`provider_http_read` drive any of the three (1 Responses, 2 Messages, 3 chat)
+over a caller-owned transport; a stream that ends early is an error. The
+older `responses_http_*` calls remain.
+
 `tests/agent_path.neo` demonstrates HTTPS stream → real subprocess MCP tool →
 continuation → final answer → atomic state snapshot against independent local
 peers. It makes no paid/live model request.
@@ -52,6 +93,34 @@ The live client uses:
 - `websocket_send_io(state, opcode, payload, deadline)`
 - `websocket_next_io(state, deadline)`
 
+The server side: `websocket_request_parse` and `websocket_response` are the
+pure handshake (`websocket_offered` tests an offered subprotocol,
+`websocket_refusal` builds a 400/403/404/426/503 answer). Over a transport:
+
+- `websocket_offer_io(io, deadline)` reads the upgrade request (path, host,
+  origin, offered subprotocols)
+- `websocket_accept_io(io, offer, protocol, headers, limit, deadline)` answers
+  101 and returns the same live state as the client side; server frames go out
+  unmasked and client frames must arrive masked
+- `websocket_refuse_io(io, status, deadline)`
+
+Many clients on one plain TCP listener, from one task:
+
+- `websocket_hub(capacity, limit)`, `websocket_hub_patience`, `websocket_hub_backlog`
+- `websocket_hub_turn(arena, listener, hub, deadline, cancellation)` waits for
+  readiness, accepts, reads, answers handshakes, pings and closes, writes what
+  is queued, and returns events: 1 opened (payload is the path), 2 message,
+  3 closed (opcode is the close code; 1006 when the connection just ended)
+- `websocket_hub_send(hub, id, opcode, payload)`, `websocket_hub_broadcast`,
+  `websocket_hub_close(hub, id, code)`, `websocket_hub_shutdown`,
+  `websocket_hub_count`
+
+Sends never block: bytes wait in the client's queue, and a client whose queue
+passes the backlog (message limit + 1 MiB unless set) is closed with 1008. A
+client has `patience` (10 s unless set) to finish its handshake or to answer a
+close. The arena must have room for `capacity` sockets. The hub does not speak
+TLS and picks no subprotocol.
+
 Each returns updated state. A receive result distinguishes `has_event`,
 `closed`, and transport/protocol error. Ping is answered with a random-masked
 pong; incoming close is echoed once, and clean completion requires that close
@@ -61,8 +130,28 @@ standard transport error conventions.
 
 Message limits are caller-selected, 1 byte through 16 MiB. The live sender emits
 complete messages, not application-generated continuation fragments. No
-compression or subprotocol is negotiated. TLS trust/authentication is supplied
+compression is negotiated; a subprotocol only on the server side, by the caller. TLS trust/authentication is supplied
 by the caller's `HttpIO`; plain TCP is not authenticated transport.
+
+## Realtime sessions
+
+`import "pkg:realtime" as rt` (depends on `websocket`). `realtime_event(state,
+message)` turns one server message into events: `session`, `speech_started`,
+`speech_stopped`, `response_started`, `audio` (decoded bytes), `transcript`,
+`text`, `input_transcript`, `tool_ready`, `response_done`, `error`. A function
+call is released as `tool_ready` only when its response ended `completed`. A
+server `error` is an event; malformed JSON or audio ends the session (71).
+
+Builders: `realtime_session_update`, `realtime_audio_append` (1 MiB a piece),
+`realtime_audio_commit`, `realtime_audio_clear`, `realtime_user_text`,
+`realtime_tool_output`, `realtime_response_create`, `realtime_response_cancel`,
+`realtime_truncate(item, played_ms)`, `realtime_headers(key)`.
+
+Over a transport: `realtime_connect_io(io, host, path, headers, deadline)`,
+`realtime_send_io`, `realtime_next_io`, `realtime_close_io`. Messages are
+bounded to 4 MiB. The profile is the OpenAI Realtime event protocol with the
+current and beta event names; it is tested against a local peer, not the live
+service. Audio is passed through in the session's format.
 
 ## Audio and RTP
 

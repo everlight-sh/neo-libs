@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "packages": {
+    "neo-realtime@0.1.0": {
+      "dependencies": {
+        "websocket": "neo-websocket@0.1.0"
+      },
+      "dependency_paths": {
+        "websocket": "../websocket"
+      },
+      "name": "neo-realtime",
+      "path": ".",
+      "sha256": null,
+      "version": "0.1.0"
+    },
+    "neo-websocket@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-websocket",
+      "path": "../websocket",
+      "sha256": "139d29bbd11ef449fa281e8bd3309d53e4638536886d9577e74c13286f2e7820",
+      "version": "0.1.0"
+    }
+  },
+  "root": "neo-realtime@0.1.0"
+}

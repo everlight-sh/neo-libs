@@ -1,0 +1,212 @@
+import "pkg:jsonrpc" as rpc
+import "std:json"
+import "std:sse"
+import "std:vec"
+import "std:http_fetch"
+
+; MCP over Streamable HTTP (protocol revisions 2025-06-18 and 2025-03-26), the
+; client side, one request at a time.
+;
+; Every message is a POST to the server's one endpoint. A request is answered
+; by a JSON body or by an event stream that carries the response after any
+; notifications and server requests that belong to it; the client reads the
+; stream as it arrives and stops at the response. A session id the server
+; issues at initialization is sent with every later message, the negotiated
+; protocol version likewise, and mcp_http_close ends the session with DELETE.
+;
+; The connection is kept between messages (HTTP/1.1 keep-alive, plain or TLS
+; 1.3) and replaced when it has been idle for idle_limit milliseconds, when
+; the server closes it, or when a stream was left before its end. A request is
+; never sent twice: after a failure the caller decides.
+;
+; Not here: the GET stream for messages the server sends on its own,
+; resumption with Last-Event-ID, the 2024-11-05 HTTP+SSE transport, OAuth (pass
+; an Authorization header), and answering server requests other than ping,
+; which get "Method not supported".
+type MCPHttpLink = { socket:Ref<Socket>,session:Option<Ref<TlsSession>>,idle_since:i64 }
+; connections counts the connections opened. limit bounds a response body and a
+; single event (4 MiB); idle_limit is in milliseconds (10 s).
+sealed type MCPHttp = { url:HttpUrl,roots:Arr Certificate _,headers:Arr HttpHeader _,link:Option<MCPHttpLink>,session_id:Arr u8 _,protocol:Arr u8 _,
+  next_id:i64,ready:bool,notifications:Vec<Json>,connections:i64,idle_limit:i64,limit:i64 }
+type MCPHttpOpen = { ok:bool,state:MCPHttp,error:Error }
+; status: the HTTP status of the answer, 0 when none arrived. error.code 2: the
+; server no longer knows the session (initialize again); 13: it wants
+; credentials; 5 with rpc_error set: the server answered with a JSON-RPC error.
+type MCPHttpReply = { state:MCPHttp,ok:bool,status:i64,result:Json,rpc_error:Json,error:Error }
+private type MCPHttpLinked = { state:MCPHttp,ok:bool,error:Error }
+private type MCPHttpStream = { state:MCPHttp,reader:HttpReader,sse:SSE,finished:bool,ok:bool,result:Json,rpc_error:Json,error:Error }
+
+; url: the endpoint, http:// or https://. roots: the certificate authorities
+; trusted for https (empty reads the system store when the first connection is
+; made). headers go with every request, for example Authorization.
+fn mcp_http_new(url:Arr u8 n,roots:Arr Certificate r,headers:Arr HttpHeader h) -> MCPHttpOpen
+  = let parsed=http_url_parse(url) in
+    MCPHttpOpen { ok=parsed.ok,error=if parsed.ok then no_error() else Error { code=22,message=parsed.error,position=0 },
+      state=MCPHttp { url=parsed,roots=roots,headers=headers,link=None::<MCPHttpLink>(),session_id="",protocol="",next_id=1,ready=false,
+        notifications=vec_empty::<Json>(),connections=0,idle_limit=10000,limit=4194304 } }
+fn mcp_http_session(borrow state:MCPHttp) -> Arr u8 _ = str_slice(state.session_id,0,len(state.session_id))
+private fn mcp_http_fail(move state:MCPHttp,status:i64,code:i64,message:Arr u8 n) -> MCPHttpReply
+  = MCPHttpReply { state=state,ok=false,status=status,result=json_value_null(),rpc_error=json_value_null(),error=Error { code=code,message=message,position=0 } }
+
+private effect(fs,net,process) fn mcp_http_drop(move state:MCPHttp) -> MCPHttp
+  = match state.link { None => state,Some(link) =>
+      let ended=match link.session { None => noop(),Some(session) => ref_release(session) } in
+      let closed=ref_release(link.socket) in state with { link=None::<MCPHttpLink>() } }
+; The state with a connection to use: the kept one while it is fresh, else a new one.
+private effect(fs,net,time,process) fn mcp_http_link(arena:Arena,move state:MCPHttp,deadline:i64) -> MCPHttpLinked
+  = let now=monotonic_ms() in if !now.ok then MCPHttpLinked { state=state,ok=false,error=now.error } else
+    let fresh=match state.link { None => false,Some(link) => now.value-link.idle_since<=state.idle_limit } in
+    if fresh then MCPHttpLinked { state=state,ok=true,error=no_error() } else
+    let state=mcp_http_drop(state) in let host=http_bare_host(state.url.host) in
+    let address=dns_lookup_any(host,deadline) in if !address.ok then MCPHttpLinked { state=state,ok=false,error=address.error } else
+    using socket=tcp_connect_address(address.value,state.url.port,deadline) in
+    let connected=socket_status(socket) in let socket_ref=adopt(socket,arena) in
+    if !connected.ok then let closed=ref_release(socket_ref) in MCPHttpLinked { state=state,ok=false,error=connected.error } else
+    if !state.url.secure then MCPHttpLinked { ok=true,error=no_error(),
+      state=state with { link=Some::<MCPHttpLink>(MCPHttpLink { socket=socket_ref,session=None::<Ref<TlsSession>>(),idle_since=now.value }),connections=state.connections+1 } } else
+    let trusted=if len(state.roots)==0 then tls_system_roots() else state.roots in
+    using session=tls_connect(borrow_ref(socket_ref),host,trusted,deadline) in
+    let secured=tls_status(session) in let session_ref=adopt(session,arena) in
+    if !secured.ok then let ended=ref_release(session_ref) in let closed=ref_release(socket_ref) in MCPHttpLinked { state=state,ok=false,error=secured.error } else
+    MCPHttpLinked { ok=true,error=no_error(),
+      state=state with { roots=trusted,link=Some::<MCPHttpLink>(MCPHttpLink { socket=socket_ref,session=Some::<Ref<TlsSession>>(session_ref),idle_since=now.value }),connections=state.connections+1 } }
+
+private effect(net,time,process) fn mcp_http_start(link:MCPHttpLink,borrow state:MCPHttp,method:Arr u8 m,body:Arr u8 q,deadline:i64,headers:Arr HttpHeader h) -> HttpReader
+  = let host=http_authority(state.url.host,state.url.port) in
+    match link.session {
+      None => http_start_keepalive_io(http_socket_transport(link.socket),method,state.url.path,host,body,deadline,state.limit,headers),
+      Some(session) => http_start_keepalive_io(http_tls_transport(link.socket,session),method,state.url.path,host,body,deadline,state.limit,headers) }
+private effect(net,time,process) fn mcp_http_next(link:MCPHttpLink,move reader:HttpReader,deadline:i64) -> HttpReader
+  = match link.session {
+      None => http_read_next_io(http_socket_transport(link.socket),reader,deadline),
+      Some(session) => http_read_next_io(http_tls_transport(link.socket,session),reader,deadline) }
+private type MCPHttpBody = { reader:HttpReader,body:Arr u8 _ }
+; The rest of a response body, and the reader at its end.
+private effect(net,time,process) fn mcp_http_body(link:MCPHttpLink,move reader:HttpReader,deadline:i64) -> MCPHttpBody
+  = loop(state=reader,out="") while state.ok && !state.done next(mcp_http_next(link,state,deadline),http_body_append(out,state.chunk))
+      yield MCPHttpBody { body=http_body_append(out,state.chunk),reader=state }
+
+; The fields of a request: the caller's, then the transport's.
+private fn mcp_http_fields(borrow state:MCPHttp,posting:bool) -> Arr HttpHeader _
+  = let a=if posting then push(push(state.headers,HttpHeader { name="Content-Type",value="application/json" }),HttpHeader { name="Accept",value="application/json, text/event-stream" }) else state.headers in
+    let b=if len(state.session_id)>0 then push(a,HttpHeader { name="Mcp-Session-Id",value=state.session_id }) else a in
+    if len(state.protocol)>0 then push(b,HttpHeader { name="MCP-Protocol-Version",value=state.protocol }) else b
+
+; A short-lived second connection that carries the client's answer to a request
+; the server sent inside a stream, while that stream stays open.
+private effect(fs,net,time,process) fn mcp_http_answer(arena:Arena,borrow state:MCPHttp,wire:Arr u8 n,deadline:i64) -> IntResult
+  = let side=mcp_http_link(arena,state with { link=None::<MCPHttpLink>() },deadline) in if !side.ok then int_error(side.error.code,side.error.message,0) else
+    match side.state.link { None => int_error(9,"MCP connection unavailable",0),Some(link) =>
+      let reader=mcp_http_start(link,side.state,"POST",json_compact(wire),deadline,mcp_http_fields(side.state,true)) in
+      let read=mcp_http_body(link,reader,deadline) in
+      let status=read.reader.status in let dropped=mcp_http_drop(side.state) in
+      if !read.reader.ok then int_error(read.reader.error.code,read.reader.error.message,0) else
+      if status<200 || status>299 then int_error(5,"MCP server refused the client's answer",status) else int_ok(status) }
+
+; One JSON-RPC message of an answer to the request with this id.
+private effect(fs,net,time,process) fn mcp_http_message(arena:Arena,move stream:MCPHttpStream,text:Arr u8 n,id:i64,deadline:i64) -> MCPHttpStream
+  = let message=rpc::rpc_decode(text) in
+    if !message.ok then stream with { ok=false,error=Error { code=71,message="invalid JSON-RPC envelope",position=0 } } else
+    if message.kind==2 then
+      if vec_len(stream.state.notifications)>=64 then stream with { ok=false,error=Error { code=27,message="MCP notification limit",position=0 } } else
+        stream with { state=stream.state with { notifications=vec_push(stream.state.notifications,json_parse(text).value) } } else
+    if message.kind==1 then
+      let response=if str_equal(message.method,"ping") then rpc::rpc_result(message.id,json_parse("{}").value).value else
+        concat("{\"jsonrpc\":\"2.0\",\"id\":",json_encode(message.id),",\"error\":{\"code\":-32601,\"message\":\"Method not supported\"}}") in
+      let sent=mcp_http_answer(arena,stream.state,response,deadline) in
+      if !sent.ok then stream with { ok=false,error=sent.error } else stream else
+    if id<1 || !rpc::rpc_id_equal(message.id,json_value_int(id)) then stream with { ok=false,error=Error { code=71,message="MCP response ID mismatch",position=0 } } else
+      stream with { finished=true,result=message.result,rpc_error=message.error,
+        error=if message.kind==3 then no_error() else Error { code=5,message="MCP remote error",position=0 } }
+private effect(fs,net,time,process) fn mcp_http_events(arena:Arena,move stream:MCPHttpStream,events:Vec<SSEEvent>,id:i64,deadline:i64) -> MCPHttpStream
+  = loop(i=0,stream=stream) while stream.ok && !stream.finished && i<vec_len(events) next(i+1,
+      match vec_get(events,i) { None => stream,Some(event) =>
+        let text=str_trim(event.data) in if len(text)==0 then stream else mcp_http_message(arena,stream,text,id,deadline) }) yield stream
+private effect(fs,net,time,process) fn mcp_http_stream_step(arena:Arena,link:MCPHttpLink,move stream:MCPHttpStream,id:i64,deadline:i64) -> MCPHttpStream
+  = let reader=mcp_http_next(link,stream.reader,deadline) in
+    if !reader.ok then stream with { reader=reader,ok=false,error=reader.error } else
+    let fed=sse_feed(stream.sse,reader.chunk,stream.state.limit) in
+    if !fed.ok then stream with { reader=reader,ok=false,error=Error { code=27,message="MCP event exceeds the limit",position=0 } } else
+      mcp_http_events(arena,stream with { reader=reader,sse=fed.state },fed.events,id,deadline)
+; A JSON body: one message, or an array of them (2025-03-26 batches).
+private effect(fs,net,time,process) fn mcp_http_document(arena:Arena,move stream:MCPHttpStream,body:Arr u8 n,id:i64,deadline:i64) -> MCPHttpStream
+  = let parsed=json_parse(body) in
+    if !parsed.ok then stream with { ok=false,error=Error { code=71,message="MCP response is not JSON",position=0 } } else
+    if parsed.value.kind!=5 then mcp_http_message(arena,stream,body,id,deadline) else
+    let items=json_array_values(parsed.value) in
+    loop(i=0,stream=stream) while stream.ok && !stream.finished && i<len(items) next(i+1,
+      check i>=0 && i<len(items) in mcp_http_message(arena,stream,json_encode(items[i]),id,deadline)) yield stream
+
+; POSTs one message and reads its answer. id is the request's id, or 0 for a
+; notification, which the server acknowledges with 202 and no message.
+private effect(fs,net,time,process) fn mcp_http_post(arena:Arena,move state:MCPHttp,wire:Arr u8 n,id:i64,deadline:i64) -> MCPHttpReply
+  = let linked=mcp_http_link(arena,state,deadline) in if !linked.ok then mcp_http_fail(linked.state,0,linked.error.code,linked.error.message) else
+    match linked.state.link { None => mcp_http_fail(linked.state,0,9,"MCP connection unavailable"),Some(link) =>
+      let reader=mcp_http_start(link,linked.state,"POST",json_compact(wire),deadline,mcp_http_fields(linked.state,true)) in
+      if !reader.ok then mcp_http_fail(mcp_http_drop(linked.state),0,reader.error.code,reader.error.message) else
+      let status=reader.status in let issued=http_response_header(reader,"mcp-session-id") in
+      let state=if issued.ok && len(linked.state.session_id)==0 && len(issued.value)>0 && len(issued.value)<=1024 then linked.state with { session_id=issued.value } else linked.state in
+      if status==404 && len(state.session_id)>0 then mcp_http_fail(mcp_http_drop(state) with { session_id="",protocol="",ready=false },status,2,"MCP session expired: the server no longer knows it") else
+      if status==401 || status==403 then mcp_http_fail(mcp_http_drop(state),status,13,concat("MCP server refused the request: HTTP ",int_text(status))) else
+      if status<200 || status>299 then mcp_http_fail(mcp_http_drop(state),status,5,concat("MCP server answered HTTP ",int_text(status))) else
+      let kind=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(if kind.ok then kind.value else "")) in
+      let events=str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;") in
+      let json=str_equal(mime,"application/json") || str_starts(mime,"application/json;") in
+      let empty=MCPHttpStream { state=state,reader=reader,sse=sse_new(),finished=false,ok=true,result=json_value_null(),rpc_error=json_value_null(),error=no_error() } in
+      let done=if events then loop(stream=empty) while stream.ok && !stream.finished && !stream.reader.done next(mcp_http_stream_step(arena,link,stream,id,deadline)) yield stream else
+        let read=mcp_http_body(link,reader,deadline) in let whole=empty with { reader=read.reader,ok=read.reader.ok,error=read.reader.error } in
+        if !whole.ok || !json || len(str_trim(read.body))==0 then whole else mcp_http_document(arena,whole,read.body,id,deadline) in
+      ; A stream usually ends right after its response: a brief look for that end
+      ; lets the connection be kept. A stream the server leaves open is dropped.
+      let done=if events && done.ok && done.finished && !done.reader.done then
+          let brief=deadline_after(25) in let reader=mcp_http_next(link,done.reader,if brief.ok && brief.value<deadline then brief.value else deadline) in done with { reader=reader } else done in
+      let now=monotonic_ms() in
+      ; The connection is kept only when the response was read to its end.
+      let kept=if done.ok && done.reader.done && http_reader_reusable(done.reader) && now.ok then
+          done.state with { link=Some::<MCPHttpLink>(link with { idle_since=now.value }) } else mcp_http_drop(done.state) in
+      if !done.ok then mcp_http_fail(kept,status,done.error.code,done.error.message) else
+      if id<1 then MCPHttpReply { state=kept,ok=true,status=status,result=json_value_null(),rpc_error=json_value_null(),error=no_error() } else
+      if !done.finished then mcp_http_fail(kept,status,if status==202 then 71 else 5,if status==202 then "MCP server accepted the request without answering it" else "MCP response ended without an answer") else
+        MCPHttpReply { state=kept,ok=done.error.code==0,status=status,result=done.result,rpc_error=done.rpc_error,error=done.error } }
+
+; One request and its response. Notifications that arrive with it are kept for
+; mcp_http_take_notifications (64 at most).
+effect(fs,net,time,process) fn mcp_http_request(arena:Arena,move state:MCPHttp,method:Arr u8 n,params:Json,deadline:i64) -> MCPHttpReply
+  = if !state.url.ok || state.next_id>=1000000000 then mcp_http_fail(state,0,9,"MCP connection unavailable") else
+    if !state.ready && !str_equal(method,"initialize") && !str_equal(method,"ping") then mcp_http_fail(state,0,22,"MCP must initialize first") else
+    if state.ready && str_equal(method,"initialize") then mcp_http_fail(state,0,22,"MCP already initialized") else
+    let id=state.next_id in let wire=rpc::rpc_request(id,method,params) in
+    if !wire.ok then mcp_http_fail(state,0,wire.error.code,wire.error.message) else
+      mcp_http_post(arena,state with { next_id=id+1 },wire.value,id,deadline)
+; One notification to the server.
+effect(fs,net,time,process) fn mcp_http_notify(arena:Arena,move state:MCPHttp,method:Arr u8 n,params:Json,deadline:i64) -> MCPHttpReply
+  = if !state.url.ok then mcp_http_fail(state,0,9,"MCP connection unavailable") else
+    let wire=rpc::rpc_notification(method,params) in if !wire.ok then mcp_http_fail(state,0,wire.error.code,wire.error.message) else
+      mcp_http_post(arena,state,wire.value,0,deadline)
+effect(fs,net,time,process) fn mcp_http_initialize(arena:Arena,move state:MCPHttp,deadline:i64) -> MCPHttpReply
+  = let params=json_parse("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"neo-mcp\",\"version\":\"0.1.0\"}}").value in
+    let reply=mcp_http_request(arena,state with { session_id="",protocol="",ready=false },"initialize",params,deadline) in if !reply.ok then reply else
+    let version=json_text(json_get(reply.result,"protocolVersion").value) in
+    let info=json_get(reply.result,"serverInfo") in let capabilities=json_get(reply.result,"capabilities") in
+    if !version.ok || !(str_equal(version.value,"2025-06-18") || str_equal(version.value,"2025-03-26")) || info.value.kind!=6 || capabilities.value.kind!=6 then
+      mcp_http_fail(reply.state,reply.status,71,"unsupported MCP initialization response") else
+    let sent=mcp_http_notify(arena,reply.state with { protocol=version.value },"notifications/initialized",json_parse("{}").value,deadline) in
+    if !sent.ok then sent else reply with { state=sent.state with { ready=true } }
+effect(fs,net,time,process) fn mcp_http_tools_list(arena:Arena,move state:MCPHttp,cursor:Arr u8 n,deadline:i64) -> MCPHttpReply
+  = mcp_http_request(arena,state,"tools/list",json_parse(if n==0 then "{}" else concat("{\"cursor\":",json_quote(cursor),"}")).value,deadline)
+effect(fs,net,time,process) fn mcp_http_tools_call(arena:Arena,move state:MCPHttp,name:Arr u8 n,arguments:Json,deadline:i64) -> MCPHttpReply
+  = if n==0 || arguments.kind!=6 then mcp_http_fail(state,0,22,"invalid tool name or arguments") else
+    mcp_http_request(arena,state,"tools/call",json_parse(concat("{\"name\":",json_quote(name),",\"arguments\":",json_encode(arguments),"}")).value,deadline)
+; Ends the session (DELETE, when the server issued a session id; a server may
+; answer 405 to say it keeps no sessions to end) and closes the connection.
+effect(fs,net,time,process) fn mcp_http_close(arena:Arena,move state:MCPHttp,deadline:i64) -> MCPHttp
+  = if len(state.session_id)==0 || !state.url.ok then mcp_http_drop(state) with { ready=false } else
+    let linked=mcp_http_link(arena,state,deadline) in
+    let ended=match linked.state.link { None => 0,Some(link) =>
+      let reader=mcp_http_start(link,linked.state,"DELETE","",deadline,mcp_http_fields(linked.state,false)) in
+      let read=mcp_http_body(link,reader,deadline) in read.reader.status } in
+    mcp_http_drop(linked.state) with { session_id="",protocol="",ready=false }
+
+type MCPHttpNotifications = { state:MCPHttp,messages:Vec<Json> }
+fn mcp_http_take_notifications(move state:MCPHttp) -> MCPHttpNotifications
+  = MCPHttpNotifications { state=state with { notifications=vec_empty::<Json>() },messages=state.notifications }

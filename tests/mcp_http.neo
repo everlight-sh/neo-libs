@@ -1,0 +1,47 @@
+import "std:json"
+import "std:http_fetch"
+import "std:vec"
+import "pkg:mcp" as mcp
+import "std:arena"
+import "std:io"
+import "std:debug"
+; mcp_http URL [CA.der] [TOKEN]: the Streamable HTTP client against
+; tests/test_mcp_http.py's server. Prints one line per step.
+private fn show(borrow label:Arr u8 _,borrow reply:mcp::MCPHttpReply) -> Arr u8 _
+  = concat(label,": ",if reply.ok then concat("ok ",json_encode(reply.result)) else
+      concat("error ",int_text(reply.error.code)," status=",int_text(reply.status),if reply.rpc_error.kind==6 then concat(" rpc=",json_encode(reply.rpc_error)) else ""),"\n")
+private effect(fs,net,env,time,process) fn exercise(url:Arr u8 _,trust:Arr u8 _,token:Arr u8 _) -> Arr u8 _
+  = using arena=new_arena(32) in let timer=deadline_after(8000) in
+    let der=if len(trust)>0 then fs_read(trust) else bytes_ok("") in check der.ok in
+    let roots=if len(trust)>0 then arr(i in 0..1) x509_parse(der.value) else arr(i in 0..0) x509_parse("") in
+    let headers=if len(token)>0 then arr(i in 0..1) HttpHeader { name="Authorization",value=concat("Bearer ",token) } else arr(i in 0..0) HttpHeader { name="",value="" } in
+    let opened=mcp::mcp_http_new(url,roots,headers) in check opened.ok in
+    let early=mcp::mcp_http_tools_list(arena,opened.state,"",timer.value) in
+    let started=mcp::mcp_http_initialize(arena,early.state,timer.value) in
+    if !started.ok then concat(show("early",early),show("initialize",started)) else
+    let session=mcp::mcp_http_session(started.state) in
+    let list=mcp::mcp_http_tools_list(arena,started.state,"",timer.value) in
+    let add=mcp::mcp_http_tools_call(arena,list.state,"add",json_parse("{\"a\":20,\"b\":22}").value,timer.value) in
+    let noted=mcp::mcp_http_take_notifications(add.state) in
+    let slow=mcp::mcp_http_tools_call(arena,noted.state,"slow",json_parse("{}").value,timer.value) in
+    let after=mcp::mcp_http_take_notifications(slow.state) in
+    let held=mcp::mcp_http_tools_call(arena,after.state,"held",json_parse("{}").value,timer.value) in
+    let missing=mcp::mcp_http_tools_call(arena,held.state,"missing",json_parse("{}").value,timer.value) in
+    let ping=mcp::mcp_http_request(arena,missing.state,"ping",json_parse("{}").value,timer.value) in
+    let batch=mcp::mcp_http_tools_call(arena,ping.state,"batch",json_parse("{}").value,timer.value) in
+    let gone=mcp::mcp_http_tools_call(arena,batch.state,"expire",json_parse("{}").value,timer.value) in
+    let again=mcp::mcp_http_tools_list(arena,gone.state,"",timer.value) in
+    let renewed=mcp::mcp_http_initialize(arena,again.state,timer.value) in
+    let relisted=mcp::mcp_http_tools_list(arena,renewed.state,"",timer.value) in
+    let connections=relisted.state.connections in
+    let closed=mcp::mcp_http_close(arena,relisted.state,timer.value) in
+    concat(show("early",early),"initialize: ",if started.ok then "ok" else "error"," session=",if len(session)>0 then "issued" else "none","\n",
+      show("tools/list",list),show("add",add),"notifications with add: ",int_text(vec_len(noted.messages)),"\n",
+      concat(show("slow",slow),"notifications with slow: ",int_text(vec_len(after.messages)),"\n",show("held stream",held),show("missing",missing),show("ping",ping),show("batch",batch),
+        concat(show("expired",gone),show("after expiry",again),"initialize again: ",if renewed.ok then "ok" else "error","\n",show("tools/list again",relisted),
+          "session after close: ",if len(mcp::mcp_http_session(closed))==0 then "none" else "kept"," connections=",int_text(connections),"\n")))
+effect(fs,net,env,time,process) fn main() -> unit
+  = let baseline=live_resources() in let trust=cli_arg(2) in let token=cli_arg(3) in
+    let text=exercise(cli_arg(1).value,if trust.present then trust.value else "",if token.present then token.value else "") in
+    let live=live_resources() in let shown=print_out(text) in
+    let out=print_out(if live==baseline then "MCP HTTP OK\n" else "leaked resources\n") in noop()

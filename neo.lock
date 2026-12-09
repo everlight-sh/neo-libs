@@ -74,6 +74,7 @@
         "oauth2": "neo-oauth2@0.1.0",
         "opus-packet": "neo-opus-packet@0.1.0",
         "providers": "neo-providers@0.1.0",
+        "realtime": "neo-realtime@0.1.0",
         "rtp": "neo-rtp@0.1.0",
         "srtp": "neo-srtp@0.1.0",
         "stun": "neo-stun@0.1.0",
@@ -91,6 +92,7 @@
         "oauth2": "oauth2",
         "opus-packet": "opus-packet",
         "providers": "providers",
+        "realtime": "realtime",
         "rtp": "rtp",
         "srtp": "srtp",
         "stun": "stun",
@@ -110,7 +112,7 @@
       },
       "name": "neo-mcp",
       "path": "mcp",
-      "sha256": "3ac90e40853958079d3c37d57767fc68219d36132912fb9d194f20590fee3112",
+      "sha256": "56d4562bfe5b565bcbaf4bc2225d976c462e5b4ec74223935b799e3804082984",
       "version": "0.1.0"
     },
     "neo-oauth2@0.1.0": {
@@ -138,7 +140,19 @@
       "dependency_paths": {},
       "name": "neo-providers",
       "path": "providers",
-      "sha256": "84fd2177c1d0d06256ccc3cb586be024e14197278853412c2c814b6c88d37b3a",
+      "sha256": "5cb0d9f8c0e9e9a9c97a239c1435cbfde5073565400b48c0e0121d58caf9d951",
+      "version": "0.1.0"
+    },
+    "neo-realtime@0.1.0": {
+      "dependencies": {
+        "websocket": "neo-websocket@0.1.0"
+      },
+      "dependency_paths": {
+        "websocket": "../websocket"
+      },
+      "name": "neo-realtime",
+      "path": "realtime",
+      "sha256": "8b54a3725fdf902198e38751d4d790de327721622db5e8e0b28260301dfe18d7",
       "version": "0.1.0"
     },
     "neo-rtp@0.1.0": {
@@ -174,7 +188,7 @@
       "dependency_paths": {},
       "name": "neo-websocket",
       "path": "websocket",
-      "sha256": "5de4c14c8748fa0f50fa5345d550082c157b612219edd1df30878cc35ed9d40e",
+      "sha256": "139d29bbd11ef449fa281e8bd3309d53e4638536886d9577e74c13286f2e7820",
       "version": "0.1.0"
     }
   },

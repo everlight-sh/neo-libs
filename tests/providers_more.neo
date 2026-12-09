@@ -1,0 +1,42 @@
+import "std:vec"
+import "pkg:providers" as provider
+import "std:sse"
+import "std:json"
+import "std:io"
+; providers_more messages|chat < stream: decodes a recorded stream a byte at a
+; time, prints every event, then the continuation the package would send.
+private fn line(item:provider::ProviderEvent) -> Arr u8 _
+  = concat(item.kind," ",json_quote(item.text)," ",json_quote(item.call.id)," ",json_quote(item.call.name)," ",json_quote(item.call.arguments),"\n")
+private fn lines(events:Vec<provider::ProviderEvent>) -> Arr u8 _
+  = loop(j=0,out="") while j<vec_len(events) next(j+1,match vec_get(events,j) { None => out,Some(item) => concat(out,line(item)) }) yield out
+private type MessagesRun = { state:provider::Messages,out:Arr u8 _ }
+private fn messages_step(move run:MessagesRun,list:Vec<SSEEvent>) -> MessagesRun
+  = loop(i=0,run=run) while i<vec_len(list) next(i+1,match vec_get(list,i) { None => run,Some(event) =>
+      let fed=provider::messages_event(run.state,event) in
+      MessagesRun { state=fed.state,out=concat(run.out,lines(fed.events),if fed.ok then "" else concat("error:",int_text(fed.error.code)," ",fed.error.message,"\n")) } }) yield run
+private type ChatRun = { state:provider::Chat,out:Arr u8 _ }
+private fn chat_step(move run:ChatRun,list:Vec<SSEEvent>) -> ChatRun
+  = loop(i=0,run=run) while i<vec_len(list) next(i+1,match vec_get(list,i) { None => run,Some(event) =>
+      let fed=provider::chat_event(run.state,event) in
+      ChatRun { state=fed.state,out=concat(run.out,lines(fed.events),if fed.ok then "" else concat("error:",int_text(fed.error.code)," ",fed.error.message,"\n")) } }) yield run
+private fn shown(result:JsonResult) -> Arr u8 _ = if result.ok then json_encode(result.value) else concat("error:",int_text(result.error.code))
+private fn messages_run(raw:Arr u8 _) -> Arr u8 _
+  = let final=loop(i=0,sse=sse_new(),run=MessagesRun { state=provider::messages_new(),out="" }) while i<len(raw) next(i+1,
+      sse_feed(sse,str_slice(raw,i,i+1),1048576).state,messages_step(run,sse_feed(sse,str_slice(raw,i,i+1),1048576).events)) yield run in
+    let history=json_parse("[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"}]").value in
+    let result=provider::messages_tool_result("toolu_01","18 C, clear",false) in
+    let results=json_parse(concat("[",shown(result),"]")).value in
+    concat(final.out,"stop ",provider::messages_stop_reason(final.state),"\ncontinue ",shown(provider::messages_continue(history,final.state,results)),"\n",
+      "request ",provider::messages_request("claude-opus-5-5",64000,"Be brief.",history,json_parse("[{\"name\":\"get_weather\",\"description\":\"Weather\",\"eager_input_streaming\":true,\"input_schema\":{\"type\":\"object\"}}]").value,
+        json_parse("{\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}}").value).value,"\n")
+private fn chat_run(raw:Arr u8 _) -> Arr u8 _
+  = let final=loop(i=0,sse=sse_new(),run=ChatRun { state=provider::chat_new(),out="" }) while i<len(raw) next(i+1,
+      sse_feed(sse,str_slice(raw,i,i+1),1048576).state,chat_step(run,sse_feed(sse,str_slice(raw,i,i+1),1048576).events)) yield run in
+    let history=json_parse("[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"}]").value in
+    let results=json_parse(concat("[",shown(provider::chat_tool_result("call_1","18 C, clear")),",",shown(provider::chat_tool_result("call_2","12:00")),"]")).value in
+    concat(final.out,"finish ",provider::chat_finish_reason(final.state),"\ncontinue ",shown(provider::chat_continue(history,final.state,results)),"\n",
+      "request ",provider::chat_request("some-model",history,json_parse("[]").value,json_parse("{\"temperature\":0}").value).value,"\n")
+effect(fs,net,env,time,process) fn main() -> unit
+  = let raw=file_read(0,4194304) in check raw.ok in
+    let text=if str_equal(cli_arg(1).value,"messages") then messages_run(raw.value) else chat_run(raw.value) in
+    let printed=print_out(text) in noop()

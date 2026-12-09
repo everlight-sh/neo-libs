@@ -15,11 +15,11 @@ Every package implements the profile stated in the table below, and none of
 them claims more than its row says. Every package except `document-store` has
 a test program under `tests/`; `document-store` has none in this repository.
 
-- Usable on their own within the stated profile: `jsonrpc`, `mcp` (stdio),
-  `websocket` (client), `html`, `dom`, `jwt`, `oauth2`, `postgres`,
+- Usable on their own within the stated profile: `jsonrpc`, `mcp` (stdio and Streamable HTTP),
+  `websocket` (client and server), `html`, `dom`, `jwt`, `oauth2`, `postgres`,
   `web-security`, `web-cache` and `document-store`.
 - Narrow building blocks: `http-client` (pool bookkeeping only), `http-server`
-  (streaming writer and SSE only), `providers` (one provider's text/tool
+  (streaming writer and SSE only), `providers` (three providers' text/tool
   profile), and the media and transport-security primitives `audio`, `rtp`,
   `opus-packet`, `stun` and `srtp`.
 
@@ -38,9 +38,10 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | Package | Implemented profile | Main limitations |
 |---|---|---|
 | `jsonrpc` | JSON-RPC 2.0 envelopes, typed results/errors, duplicate-key rejection | No batch client |
-| `mcp` | Sequential stdio initialization, tools/list pagination, tools/call, notifications, ping, deadlines and cancellation | No Streamable HTTP transport or concurrent request multiplexer |
-| `providers` | OpenAI Responses text/tool SSE, typed HTTP driver, continuation preserving opaque reasoning/output items | No other providers, no realtime session adapters |
-| `websocket` | Client upgrade, live TCP/TLS transport callbacks, masking, fragmentation, control frames, automatic pong/close, bounded messages | No compression, subprotocol negotiation, server upgrade/session API or reconnect policy |
+| `mcp` | Sequential initialization, tools/list pagination, tools/call, notifications, ping and deadlines over stdio and over Streamable HTTP (JSON and event-stream answers, session ids, plain or TLS 1.3) | No stream for messages the server sends on its own (GET), no resumption, no OAuth flow, no concurrent request multiplexer |
+| `providers` | Streaming decoders with one event vocabulary for OpenAI Responses, Anthropic Messages (text, tool use, thinking blocks kept with their signatures) and OpenAI-style chat completions; request, tool-result and continuation builders; one typed HTTP driver for all three | No non-streaming calls, no retries or fallbacks, no citations, no server-tool result handling; realtime sessions are in `realtime` |
+| `realtime` | Realtime model sessions over WebSocket (the OpenAI Realtime event protocol, current and beta event names): session set-up, audio in and out, transcripts, function calls released only when their response completed, interruption (cancel and truncate), orderly close; pure decoder and builders plus transport calls | Tested against a local peer only, not the live service; no WebRTC or SIP transport, no audio capture, playback, resampling or pacing |
+| `websocket` | Client upgrade and server handshake (request parsing, 101 answer, refusals, subprotocol choice), live TCP/TLS transport callbacks on both sides, a hub that serves many clients of one plain TCP listener from one task (non-blocking, per-client queues, slow clients closed), masking, fragmentation, control frames, automatic pong/close, bounded messages | No compression (permessage-deflate); the hub is plain TCP only (TLS per connection through the transport calls, or a terminating proxy) |
 | `http-client` | Origin-keyed bounded HTTP/1.1 keep-alive pool bookkeeping | Caller owns actual sockets, deadlines and eviction cleanup |
 | `http-server` | Chunked HTTP/1.1 streaming writer and SSE encoding/flush | No routing or authentication API |
 | [`web-security`](web-security/README.md) | Signed sessions with per-user revocation, CSRF, PBKDF2 passwords, file-locked rate limiting per account or client address | Application owns authorization and secret management |
@@ -175,8 +176,7 @@ and empty-root audit.
 A realtime voice stack would still need: a real pure-Neo Opus encoder and
 decoder; DTLS handshake/authentication/exporter; complete ICE/TURN/SDP and
 SCTP/data channels; WebRTC orchestration and browser/provider interoperability;
-full-duplex pacing, backpressure, interruption/recovery. Also missing are an
-HTTP transport for MCP and broader provider coverage. Wider TLS/PKIX/network
+full-duplex pacing, backpressure, interruption/recovery. Wider TLS/PKIX/network
 interoperability and security review also remain. Existing tests establish the
 supported profiles and nothing beyond them.
 

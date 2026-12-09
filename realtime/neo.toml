@@ -1,0 +1,6 @@
+[package]
+name="neo-realtime"
+version="0.1.0"
+entry="src/lib.neo"
+[dependencies]
+websocket={path="../websocket",version="0.1.0"}

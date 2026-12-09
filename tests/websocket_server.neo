@@ -1,0 +1,60 @@
+import "pkg:websocket" as ws
+import "std:https_client"
+import "std:tls_server"
+import "std:reactor"
+import "std:arena"
+import "std:vec"
+import "std:io"
+import "std:debug"
+; websocket_server hub CLIENTS            a chat room on one listener: every text
+;                                         is sent to everyone; "bye" closes the sender;
+;                                         ends when CLIENTS have come and gone
+; websocket_server one plain|tls [CHAIN KEY]   one connection served over a transport
+; Prints "port N" first.
+private type Room = { hub:ws::WSHub,left:i64,lines:Arr u8 _ }
+private effect(time) fn react(move room:Room,event:ws::WSHubEvent) -> Room
+  = if event.kind==1 then
+      let hello=ws::websocket_hub_send(room.hub,event.id,1,concat("welcome ",int_text(event.id)," ",event.payload)) in
+      room with { hub=hello.hub,lines=concat(room.lines,"open ",int_text(event.id)," ",event.payload,"\n") } else
+    if event.kind==3 then room with { left=room.left+1,lines=concat(room.lines,"closed ",int_text(event.id)," ",int_text(event.opcode),"\n") } else
+    if str_equal(event.payload,"bye") then room with { hub=ws::websocket_hub_close(room.hub,event.id,1000) } else
+    if event.opcode==2 then let echo=ws::websocket_hub_send(room.hub,event.id,2,event.payload) in room with { hub=echo.hub } else
+      room with { hub=ws::websocket_hub_broadcast(room.hub,1,concat(int_text(event.id),": ",event.payload)) }
+private effect(fs,net,time,process) fn room(clients:i64) -> Arr u8 _
+  = using arena=new_arena(64) in using cancellation=new_cancellation() in using listener=tcp_listen("127.0.0.1",0,64) in
+    let port=listener_port(listener) in check port.ok in let shown=print_out(concat("port ",int_text(port.value),"\n")) in
+    let timer=deadline_after(20000) in let hub=ws::websocket_hub_patience(ws::websocket_hub(32,1048576),1500) in
+    let done=loop(room=Room { hub=hub,left=0,lines="" },ok=true) while ok && room.left<clients next(
+      let turn=ws::websocket_hub_turn(arena,listener,room.hub,timer.value,cancellation) in
+      loop(i=0,room=room with { hub=turn.hub }) while i<vec_len(turn.events) next(i+1,match vec_get(turn.events,i) { None => room,Some(event) => react(room,event) }) yield room,
+      let now=monotonic_ms() in now.ok && now.value<timer.value) yield room in
+    let count=ws::websocket_hub_count(done.hub) in let ended=ws::websocket_hub_shutdown(done.hub) in
+    concat(done.lines,"left ",int_text(done.left)," connected ",int_text(count),"\n")
+private effect(fs,net,time,process) fn talk<C>(io:HttpIO<C>,deadline:i64) -> Arr u8 _
+  = let offer=ws::websocket_offer_io(io,deadline) in
+    if !offer.ok then let refused=ws::websocket_refuse_io(io,400,deadline) in "refused\n" else
+    if !str_equal(offer.request.path,"/talk") then let refused=ws::websocket_refuse_io(io,404,deadline) in "not found\n" else
+    let protocol=if ws::websocket_offered(offer.request,"chat.v2") then "chat.v2" else "" in
+    let live=ws::websocket_accept_io(io,offer,protocol,arr(i in 0..0) HttpHeader { name="",value="" },1048576,deadline) in
+    if !live.ok then concat("error ",int_text(live.error.code),"\n") else
+    let hello=ws::websocket_send_io(live,1,concat("hello ",offer.request.origin),deadline) in
+    let result=loop(read=ws::websocket_next_io(hello,deadline),lines="",count=0) while read.ok && !read.closed && count<32 next(
+      ws::websocket_next_io(if read.has_event && read.event.opcode==1 then ws::websocket_send_io(read.state,1,concat("echo ",read.event.payload),deadline) else read.state,deadline),
+      if read.has_event && read.event.opcode<8 then concat(lines,"message ",read.event.payload,"\n") else lines,count+1) yield concat(lines,if read.ok then "closed\n" else concat("error ",int_text(read.error.code),"\n")) in
+    concat("protocol ",if len(protocol)>0 then protocol else "none","\n",result)
+private effect(fs,net,time,process) fn one(secure:bool,chain:Arr u8 _,key:Arr u8 _) -> Arr u8 _
+  = using arena=new_arena(8) in using cancellation=new_cancellation() in using listener=tcp_listen("127.0.0.1",0,8) in
+    let port=listener_port(listener) in check port.ok in let shown=print_out(concat("port ",int_text(port.value),"\n")) in
+    let timer=deadline_after(10000) in using socket=listener_accept(listener,timer.value,cancellation) in
+    let status=socket_status(socket) in check status.ok in let socket_ref=adopt(socket,arena) in
+    if !secure then talk(http_socket_transport(socket_ref),timer.value) else
+    let chain_text=fs_read(chain) in let key_text=fs_read(key) in check chain_text.ok && key_text.ok in
+    let config=tls_server_config_pem(chain_text.value,key_text.value,arr(i in 0..0) "") in
+    using session=tls_accept(borrow_ref(socket_ref),config,timer.value) in let secured=tls_status(session) in check secured.ok in
+    let session_ref=adopt(session,arena) in talk(http_tls_transport(socket_ref,session_ref),timer.value)
+effect(fs,net,env,time,process) fn main() -> unit
+  = let baseline=live_resources() in let mode=cli_arg(1).value in
+    let text=if str_equal(mode,"hub") then room(int_parse(cli_arg(2).value).value) else
+      one(str_equal(cli_arg(2).value,"tls"),if cli_arg(3).present then cli_arg(3).value else "",if cli_arg(4).present then cli_arg(4).value else "") in
+    let live=live_resources() in let shown=print_out(text) in
+    let out=print_out(if live==baseline then "server OK\n" else "leaked resources\n") in noop()

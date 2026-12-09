@@ -1,0 +1,135 @@
+import "pkg:websocket" as ws
+import "std:http_client"
+import "std:base64"
+import "std:json"
+import "std:vec"
+
+; Realtime model sessions over a WebSocket: the JSON event protocol of the
+; OpenAI Realtime API (the names of the current interface and of its beta
+; are both read), reduced to a small set of events an application reacts to.
+; The decoder and the message builders are pure; realtime_connect_io,
+; realtime_send_io and realtime_next_io carry them over any transport the
+; websocket package can use.
+;
+; kind                what happened                      fields
+; session             session created or updated         value: the session object
+; speech_started      the user began to speak            id: the item being spoken into
+; speech_stopped      the user stopped
+; response_started    the model began a response         id: the response
+; audio               a piece of the model's speech      audio: decoded bytes, id: the item
+; transcript          text of the model's speech         text, id: the item
+; text                a piece of a text answer           text, id: the item
+; input_transcript    what the user said, transcribed    text, id: the item
+; tool_ready          a function call to run             id: call_id, name, text: arguments (a JSON object)
+; response_done       the response ended                 text: its status, id: the response
+; error               the server reported an error       text: its message, value: the error
+;
+; tool_ready is issued when the response that asked for the call has ended
+; with status "completed", never for a cancelled or incomplete one. A server
+; error does not end the session; a message that is not JSON, or audio that is
+; not base64, does (error 71). Limits: 4 MiB a message, 32 pending calls.
+; Not here: WebRTC and SIP transports, audio capture, playback, resampling and
+; pacing (audio is passed through in the session's format).
+type RealtimeEvent = { kind:Arr u8 _,text:Arr u8 _,audio:Arr u8 _,id:Arr u8 _,name:Arr u8 _,value:Json }
+private type RealtimeCall = { id:Arr u8 _,name:Arr u8 _,arguments:Arr u8 _ }
+sealed type Realtime = { session:Arr u8 _,response:Arr u8 _,calls:Vec<RealtimeCall>,failed:bool }
+type RealtimeFeed = { state:Realtime,events:Vec<RealtimeEvent>,ok:bool,error:Error }
+fn realtime_new() -> Realtime = Realtime { session="",response="",calls=vec_empty::<RealtimeCall>(),failed=false }
+; The session id, empty before the server announced it.
+fn realtime_session(borrow state:Realtime) -> Arr u8 _ = str_slice(state.session,0,len(state.session))
+; The response in progress, empty between responses.
+fn realtime_response(borrow state:Realtime) -> Arr u8 _ = str_slice(state.response,0,len(state.response))
+private fn rt_text(doc:Json,name:Arr u8 _) -> Arr u8 _ = let text=json_text(json_get(doc,name).value) in if text.ok then text.value else ""
+private fn rt_member(doc:Json,name:Arr u8 _) -> Json = json_get(doc,name).value
+private fn rt_error(move state:Realtime,code:i64,message:Arr u8 _) -> RealtimeFeed
+  = RealtimeFeed { state=state with { failed=true },events=vec_empty::<RealtimeEvent>(),ok=false,error=Error { code=code,message=message,position=0 } }
+private fn rt_quiet(move state:Realtime) -> RealtimeFeed = RealtimeFeed { state=state,events=vec_empty::<RealtimeEvent>(),ok=true,error=no_error() }
+private fn rt_event(kind:Arr u8 _,text:Arr u8 _,id:Arr u8 _) -> RealtimeEvent = RealtimeEvent { kind=kind,text=text,audio="",id=id,name="",value=json_value_null() }
+private fn rt_one(move state:Realtime,event:RealtimeEvent) -> RealtimeFeed
+  = RealtimeFeed { state=state,events=vec_push(vec_empty::<RealtimeEvent>(),event),ok=true,error=no_error() }
+private fn rt_is(kind:Arr u8 _,current:Arr u8 _,beta:Arr u8 _) -> bool = str_equal(kind,current) || str_equal(kind,beta)
+; One text message from the server.
+fn realtime_event(move state:Realtime,message:Arr u8 n) -> RealtimeFeed
+  = if state.failed then rt_error(state,9,"realtime session already failed") else
+    if n>4194304 then rt_error(state,27,"realtime message exceeds the limit") else
+    let parsed=json_parse(message) in let doc=parsed.value in let kind=rt_text(doc,"type") in
+    if !parsed.ok || doc.kind!=6 || len(kind)==0 then rt_error(state,71,"invalid realtime event") else
+    let item=rt_text(doc,"item_id") in
+    if str_equal(kind,"session.created") || str_equal(kind,"session.updated") then
+      let session=rt_member(doc,"session") in let id=rt_text(session,"id") in
+      rt_one(state with { session=if len(id)>0 then id else state.session },rt_event("session","",id) with { value=session }) else
+    if str_equal(kind,"input_audio_buffer.speech_started") then rt_one(state,rt_event("speech_started","",item)) else
+    if str_equal(kind,"input_audio_buffer.speech_stopped") then rt_one(state,rt_event("speech_stopped","",item)) else
+    if str_equal(kind,"response.created") then
+      let id=rt_text(rt_member(doc,"response"),"id") in rt_one(state with { response=id,calls=vec_empty::<RealtimeCall>() },rt_event("response_started","",id)) else
+    if rt_is(kind,"response.output_audio.delta","response.audio.delta") then
+      let audio=base64_decode(rt_text(doc,"delta")) in if !audio.ok then rt_error(state,71,"realtime audio is not base64") else
+      rt_one(state,rt_event("audio","",item) with { audio=audio.value }) else
+    if rt_is(kind,"response.output_audio_transcript.delta","response.audio_transcript.delta") then rt_one(state,rt_event("transcript",rt_text(doc,"delta"),item)) else
+    if rt_is(kind,"response.output_text.delta","response.text.delta") then rt_one(state,rt_event("text",rt_text(doc,"delta"),item)) else
+    if str_equal(kind,"conversation.item.input_audio_transcription.completed") then rt_one(state,rt_event("input_transcript",rt_text(doc,"transcript"),item)) else
+    if str_equal(kind,"response.output_item.done") then
+      let done=rt_member(doc,"item") in if !str_equal(rt_text(done,"type"),"function_call") then rt_quiet(state) else
+      let call=rt_text(done,"call_id") in let name=rt_text(done,"name") in let text=rt_text(done,"arguments") in
+      let arguments=json_parse(if len(str_trim(text))==0 then "{}" else text) in
+      if len(call)==0 || len(name)==0 || !arguments.ok || arguments.value.kind!=6 || vec_len(state.calls)>=32 then rt_error(state,71,"invalid realtime function call") else
+      rt_quiet(state with { calls=vec_push(state.calls,RealtimeCall { id=call,name=name,arguments=if len(str_trim(text))==0 then "{}" else text }) }) else
+    if str_equal(kind,"response.done") then
+      let response=rt_member(doc,"response") in let status=rt_text(response,"status") in let id=rt_text(response,"id") in
+      let ready=if !str_equal(status,"completed") then vec_empty::<RealtimeEvent>() else
+        loop(i=0,out=vec_empty::<RealtimeEvent>()) while i<vec_len(state.calls) next(i+1,match vec_get(state.calls,i) { None => out,
+          Some(call) => vec_push(out,rt_event("tool_ready",call.arguments,call.id) with { name=call.name }) }) yield out in
+      RealtimeFeed { state=state with { response="",calls=vec_empty::<RealtimeCall>() },ok=true,error=no_error(),
+        events=vec_push(ready,rt_event("response_done",status,id) with { value=response }) } else
+    if str_equal(kind,"error") then
+      let problem=rt_member(doc,"error") in rt_one(state,rt_event("error",rt_text(problem,"message"),rt_text(problem,"event_id")) with { value=problem }) else rt_quiet(state)
+
+; ---- Messages to the server ----
+; session: the fields to change, for example {"type":"realtime","instructions":"...","tools":[...]}.
+fn realtime_session_update(session:Json) -> BytesResult
+  = if session.kind!=6 then bytes_error(22,"session must be an object",0) else bytes_ok(concat("{\"type\":\"session.update\",\"session\":",json_encode(session),"}"))
+; A piece of the user's audio, in the session's input format; 1 MiB at most.
+fn realtime_audio_append(audio:Arr u8 n) -> BytesResult
+  = if n==0 || n>1048576 then bytes_error(22,"audio piece must be 1 byte to 1 MiB",0) else
+    bytes_ok(concat("{\"type\":\"input_audio_buffer.append\",\"audio\":\"",base64_encode(audio),"\"}"))
+; Ends the user's turn when the server is not detecting speech itself.
+fn realtime_audio_commit() -> Arr u8 _ = "{\"type\":\"input_audio_buffer.commit\"}"
+fn realtime_audio_clear() -> Arr u8 _ = "{\"type\":\"input_audio_buffer.clear\"}"
+fn realtime_user_text(text:Arr u8 n) -> Arr u8 _
+  = concat("{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":",json_quote(text),"}]}}")
+; The result of a function call; follow it with realtime_response_create.
+fn realtime_tool_output(call_id:Arr u8 n,output:Arr u8 _) -> BytesResult
+  = if n==0 then bytes_error(22,"empty function call ID",0) else
+    bytes_ok(concat("{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"function_call_output\",\"call_id\":",json_quote(call_id),",\"output\":",json_quote(output),"}}"))
+fn realtime_response_create() -> Arr u8 _ = "{\"type\":\"response.create\"}"
+; Stops the response in progress, for example when the user starts to speak.
+fn realtime_response_cancel() -> Arr u8 _ = "{\"type\":\"response.cancel\"}"
+; Tells the server how much of an item's audio was actually played before an interruption.
+fn realtime_truncate(item:Arr u8 n,played_ms:i64) -> BytesResult
+  = if n==0 || played_ms<0 then bytes_error(22,"invalid truncation",0) else
+    bytes_ok(concat("{\"type\":\"conversation.item.truncate\",\"item_id\":",json_quote(item),",\"content_index\":0,\"audio_end_ms\":",int_text(played_ms),"}"))
+fn realtime_headers(key:Arr u8 _) -> Arr HttpHeader _ = arr(i in 0..1) HttpHeader { name="Authorization",value=concat("Bearer ",key) }
+
+; ---- Over a transport ----
+type RealtimeLive<C> = { socket:ws::WSLive<C>,state:Realtime,ok:bool,error:Error }
+; closed: the server closed the connection in order. events may be empty.
+type RealtimeRead<C> = { live:RealtimeLive<C>,events:Vec<RealtimeEvent>,closed:bool,ok:bool,error:Error }
+; path names the model, for example "/v1/realtime?model=...".
+effect(net,time,process) fn realtime_connect_io<C>(io:HttpIO<C>,host:Arr u8 _,path:Arr u8 _,headers:Arr HttpHeader _,deadline:i64) -> RealtimeLive<C>
+  = let socket=ws::websocket_connect_io(io,host,path,headers,4194304,deadline) in
+    RealtimeLive::<C> { socket=socket,state=realtime_new(),ok=socket.ok,error=socket.error }
+effect(net,time,process) fn realtime_send_io<C>(move live:RealtimeLive<C>,message:Arr u8 _,deadline:i64) -> RealtimeLive<C>
+  = if !live.ok then live else
+    let socket=ws::websocket_send_io(live.socket,1,message,deadline) in live with { socket=socket,ok=socket.ok,error=socket.error }
+; Waits for the next message from the server and decodes it.
+effect(net,time,process) fn realtime_next_io<C>(move live:RealtimeLive<C>,deadline:i64) -> RealtimeRead<C>
+  = let none=vec_empty::<RealtimeEvent>() in
+    if !live.ok then RealtimeRead::<C> { live=live,events=none,closed=false,ok=false,error=live.error } else
+    let read=ws::websocket_next_io(live.socket,deadline) in
+    if !read.ok then RealtimeRead::<C> { live=live with { socket=read.state,ok=false,error=read.error },events=none,closed=false,ok=false,error=read.error } else
+    if !read.has_event || read.event.opcode!=1 then RealtimeRead::<C> { live=live with { socket=read.state },events=none,closed=read.closed,ok=true,error=no_error() } else
+    let fed=realtime_event(live.state,read.event.payload) in
+    RealtimeRead::<C> { live=live with { socket=read.state,state=fed.state,ok=fed.ok,error=fed.error },events=fed.events,closed=false,ok=fed.ok,error=fed.error }
+; Starts the closing handshake; keep calling realtime_next_io until closed.
+effect(net,time,process) fn realtime_close_io<C>(move live:RealtimeLive<C>,deadline:i64) -> RealtimeLive<C>
+  = if !live.ok then live else let socket=ws::websocket_send_io(live.socket,8,"\x03\xe8",deadline) in live with { socket=socket,ok=socket.ok,error=socket.error }

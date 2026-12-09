@@ -1,0 +1,42 @@
+import "pkg:realtime" as rt
+import "std:https_client"
+import "std:arena"
+import "std:json"
+import "std:vec"
+import "std:io"
+import "std:debug"
+; realtime PORT: one voice turn against tests/test_realtime.py's server. The
+; reactions are the ones an application has: run the tool the model asks for,
+; cancel and truncate when the user speaks over the model.
+private type Turn<C> = { live:rt::RealtimeLive<C>,out:Arr u8 _,audio:i64,finished:bool }
+private effect(net,time,process) fn react<C>(move turn:Turn<C>,event:rt::RealtimeEvent,deadline:i64) -> Turn<C>
+  = let line=concat(event.kind,if len(event.text)>0 then concat(" ",event.text) else "",if len(event.id)>0 then concat(" [",event.id,"]") else "",
+      if len(event.name)>0 then concat(" ",event.name) else "",if len(event.audio)>0 then concat(" ",int_text(len(event.audio))," bytes") else "","\n") in
+    let noted=turn with { out=concat(turn.out,line),audio=turn.audio+len(event.audio) } in
+    if str_equal(event.kind,"tool_ready") then
+      let result=rt::realtime_tool_output(event.id,concat("{\"celsius\":18,\"asked\":",event.text,"}")) in check result.ok in
+      let sent=rt::realtime_send_io(noted.live,result.value,deadline) in noted with { live=rt::realtime_send_io(sent,rt::realtime_response_create(),deadline) } else
+    if str_equal(event.kind,"speech_started") && len(rt::realtime_response(noted.live.state))>0 then
+      let cut=rt::realtime_truncate("item_speech",120) in check cut.ok in
+      let sent=rt::realtime_send_io(noted.live,rt::realtime_response_cancel(),deadline) in noted with { live=rt::realtime_send_io(sent,cut.value,deadline) } else
+    if str_equal(event.kind,"input_transcript") then noted with { finished=true,live=rt::realtime_close_io(noted.live,deadline) } else noted
+private effect(fs,net,time,process) fn session<C>(io:HttpIO<C>,deadline:i64) -> Arr u8 _
+  = let opened=rt::realtime_connect_io(io,"localhost","/v1/realtime?model=test-realtime",rt::realtime_headers("test-key"),deadline) in
+    if !opened.ok then concat("connect error ",int_text(opened.error.code),"\n") else
+    let update=rt::realtime_session_update(json_parse("{\"type\":\"realtime\",\"instructions\":\"Be brief.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\"}]}").value) in check update.ok in
+    let voice=rt::realtime_audio_append(arr(i in 0..320) u8(i%251)) in check voice.ok in
+    let a=rt::realtime_send_io(opened,update.value,deadline) in let b=rt::realtime_send_io(a,voice.value,deadline) in
+    let c=rt::realtime_send_io(b,rt::realtime_audio_commit(),deadline) in let d=rt::realtime_send_io(c,rt::realtime_user_text("And in Paris?"),deadline) in
+    let started=rt::realtime_send_io(d,rt::realtime_response_create(),deadline) in
+    let done=loop(turn=Turn::<C> { live=started,out="",audio=0,finished=false },closed=false,rounds=0) while turn.live.ok && !closed && rounds<200 next(
+      let read=rt::realtime_next_io(turn.live,deadline) in
+      loop(i=0,turn=turn with { live=read.live }) while i<vec_len(read.events) next(i+1,match vec_get(read.events,i) { None => turn,Some(event) => react(turn,event,deadline) }) yield turn,
+      turn.finished,rounds+1) yield turn in
+    let last=loop(read=rt::realtime_next_io(done.live,deadline),rounds=0) while read.ok && !read.closed && rounds<8 next(rt::realtime_next_io(read.live,deadline),rounds+1) yield read in
+    concat(done.out,"session ",rt::realtime_session(done.live.state)," audio ",int_text(done.audio),if done.live.ok && last.ok && last.closed then " closed" else concat(" error ",int_text(if done.live.ok then last.error.code else done.live.error.code)),"\n")
+private effect(fs,net,time,process) fn exercise(port:i64) -> Arr u8 _
+  = using arena=new_arena(4) in let timer=deadline_after(8000) in using socket=tcp_connect("127.0.0.1",port,timer.value) in
+    let status=socket_status(socket) in check status.ok in let socket_ref=adopt(socket,arena) in session(http_socket_transport(socket_ref),timer.value)
+effect(fs,net,env,time,process) fn main() -> unit
+  = let baseline=live_resources() in let text=exercise(int_parse(cli_arg(1).value).value) in
+    let live=live_resources() in check live==baseline in let out=print_out(text) in noop()

@@ -108,3 +108,272 @@ effect(net,time,process) fn responses_http_read<C>(move state:ResponsesHTTP<C>,d
     let current=responses_http_events(state with { reader=reader,sse=fed.state,events=vec_empty::<ProviderEvent>() },fed.events) in
     if current.reader.done && !current.stream.terminal then current with { ok=false,done=true,error=Error { code=5,message="truncated provider stream",position=0 } } else
       current with { done=current.reader.done || current.stream.terminal || !current.ok }
+
+; ---- Shared by the decoders below ----
+private fn provider_text(doc:Json,name:Arr u8 _) -> BytesResult = json_text(json_get(doc,name).value)
+private fn provider_member(doc:Json,name:Arr u8 _) -> Json = json_get(doc,name).value
+private fn provider_values(items:Vec<Json>) -> Json
+  = let count=vec_len(items) in check count>=0 in json_value_array(arr(i in 0..count) match vec_get(items,i) { None => json_value_null(),Some(item) => item }).value
+; A JSON array followed by more elements.
+private fn provider_append(first:Json,second:Arr Json m) -> JsonResult
+  = if first.kind!=5 then JsonResult { ok=false,value=json_value_null(),error=Error { code=22,message="continuation requires arrays",position=0 } } else
+    let a=json_array_values(first) in json_value_array(arr(i in 0..(len(a)+m)) if i<len(a) then a[i] else check i-len(a)>=0 && i-len(a)<m in second[i-len(a)])
+; The members of a JSON object as text to place inside another object: ,"a":1,"b":2
+private fn provider_options(options:Json) -> Arr u8 _
+  = let raw=str_trim(json_encode(options)) in let size=len(raw) in
+    if options.kind!=6 || size<3 || len(str_trim(str_slice(raw,1,size-1)))==0 then "" else concat(",",str_slice(raw,1,size-1))
+private fn provider_calls_ready(calls:Vec<ProviderCall>,move out:Vec<ProviderEvent>) -> Vec<ProviderEvent>
+  = loop(i=0,out=out) while i<vec_len(calls) next(i+1,
+      vec_push(out,ProviderEvent { kind="tool_ready",text="",call=provider_at(calls,i),value=json_value_null() })) yield out
+
+; ---- Anthropic Messages, streaming ----
+;
+; The same event kinds as the Responses decoder: created, text, tool_start,
+; tool_delta, item_done, tool_ready, completed; and thinking for summarized
+; reasoning text. completed carries the stop reason as its text. tool_ready is
+; issued only when the message stopped with "tool_use": a tool call cut off by
+; "max_tokens" or "refusal" is never marked ready.
+;
+; Every finished content block is kept as the API sent it (thinking blocks
+; with their signatures, redacted thinking, tool calls with parsed input), so
+; messages_assistant returns the assistant turn to send back unchanged.
+; Limits: 64 blocks, 32 tool calls, 1 MiB of input per call, 1 MiB of text and
+; thinking together. Citations deltas are not kept.
+private type MessageBlock = { index:i64,kind:i64,text:Arr u8 _,signature:Arr u8 _,start:Json,open:bool }
+sealed type Messages = { id:Arr u8 _,blocks:Vec<MessageBlock>,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,stop:Arr u8 _,terminal:bool,failed:bool }
+type MessagesFeed = { state:Messages,events:Vec<ProviderEvent>,ok:bool,error:Error }
+fn messages_new() -> Messages
+  = Messages { id="",blocks=vec_empty::<MessageBlock>(),calls=vec_empty::<ProviderCall>(),items=vec_empty::<Json>(),text_bytes=0,stop="",terminal=false,failed=false }
+; "end_turn", "tool_use", "max_tokens", "refusal", ...; empty until the message says.
+fn messages_stop_reason(borrow state:Messages) -> Arr u8 _ = str_slice(state.stop,0,len(state.stop))
+private fn messages_error(move state:Messages,code:i64,message:Arr u8 _) -> MessagesFeed
+  = MessagesFeed { state=state with { failed=true,terminal=true },events=vec_empty::<ProviderEvent>(),ok=false,error=Error { code=code,message=message,position=0 } }
+private fn messages_quiet(move state:Messages) -> MessagesFeed = MessagesFeed { state=state,events=vec_empty::<ProviderEvent>(),ok=true,error=no_error() }
+private fn messages_one(move state:Messages,kind:Arr u8 _,text:Arr u8 _,call:ProviderCall,value:Json) -> MessagesFeed
+  = MessagesFeed { state=state,events=vec_push(vec_empty::<ProviderEvent>(),ProviderEvent { kind=kind,text=text,call=call,value=value }),ok=true,error=no_error() }
+private fn messages_block_at(blocks:Vec<MessageBlock>,index:i64) -> i64
+  = loop(i=0,found= -1) while found<0 && i<vec_len(blocks) next(i+1,match vec_get(blocks,i) { None => -1,Some(block) => if block.index==index then i else -1 }) yield found
+private fn messages_call_at(calls:Vec<ProviderCall>,index:i64) -> i64
+  = loop(i=0,found= -1) while found<0 && i<vec_len(calls) next(i+1,if provider_at(calls,i).index==index then i else -1) yield found
+private fn messages_started(move state:Messages,doc:Json) -> MessagesFeed
+  = let index=json_int(provider_member(doc,"index")) in let block=provider_member(doc,"content_block") in let kind=provider_text(block,"type") in
+    if !index.ok || index.value<0 || block.kind!=6 || !kind.ok || messages_block_at(state.blocks,index.value)>=0 || vec_len(state.blocks)>=64 then messages_error(state,71,"invalid content block start") else
+    let empty=provider_empty_call() in
+    if str_equal(kind.value,"tool_use") then
+      let id=provider_text(block,"id") in let name=provider_text(block,"name") in
+      let duplicate=loop(i=0,found=false) while !found && i<vec_len(state.calls) next(i+1,str_equal(provider_at(state.calls,i).id,id.value)) yield found in
+      if !id.ok || len(id.value)==0 || !name.ok || len(name.value)==0 || duplicate || vec_len(state.calls)>=32 then messages_error(state,71,"invalid or duplicate tool call") else
+      let call=ProviderCall { index=index.value,item=id.value,id=id.value,name=name.value,arguments="",done=false } in
+      messages_one(state with { blocks=vec_push(state.blocks,MessageBlock { index=index.value,kind=2,text="",signature="",start=block,open=true }),calls=vec_push(state.calls,call) },"tool_start","",call,block) else
+    let text=provider_text(block,if str_equal(kind.value,"thinking") then "thinking" else "text") in let signature=provider_text(block,"signature") in
+    let code=if str_equal(kind.value,"text") then 1 else if str_equal(kind.value,"thinking") then 3 else 4 in
+    messages_quiet(state with { blocks=vec_push(state.blocks,MessageBlock { index=index.value,kind=code,text=if text.ok && code!=4 then text.value else "",
+      signature=if signature.ok then signature.value else "",start=block,open=true }) })
+private fn messages_changed(move state:Messages,doc:Json) -> MessagesFeed
+  = let index=json_int(provider_member(doc,"index")) in let delta=provider_member(doc,"delta") in let kind=provider_text(delta,"type") in
+    let at=messages_block_at(state.blocks,if index.ok then index.value else -1) in
+    match vec_get(state.blocks,at) { None => messages_error(state,71,"delta for an unknown content block"),Some(block) =>
+      if !block.open || !kind.ok then messages_error(state,71,"invalid content block delta") else
+      let empty=provider_empty_call() in
+      if str_equal(kind.value,"text_delta") && block.kind==1 || str_equal(kind.value,"thinking_delta") && block.kind==3 then
+        let text=provider_text(delta,if block.kind==1 then "text" else "thinking") in
+        if !text.ok || state.text_bytes+len(text.value)>1048576 then messages_error(state,27,"invalid or excessive provider text") else
+        if len(text.value)==0 then messages_quiet(state) else
+        messages_one(state with { text_bytes=state.text_bytes+len(text.value),blocks=vec_set(state.blocks,at,block with { text=concat(block.text,text.value) }) },
+          if block.kind==1 then "text" else "thinking",text.value,empty,json_value_null()) else
+      if str_equal(kind.value,"signature_delta") && block.kind==3 then
+        let text=provider_text(delta,"signature") in if !text.ok || len(block.signature)+len(text.value)>1048576 then messages_error(state,27,"invalid thinking signature") else
+        messages_quiet(state with { blocks=vec_set(state.blocks,at,block with { signature=concat(block.signature,text.value) }) }) else
+      if str_equal(kind.value,"input_json_delta") && block.kind==2 then
+        let text=provider_text(delta,"partial_json") in let slot=messages_call_at(state.calls,block.index) in let call=provider_at(state.calls,slot) in
+        if !text.ok || slot<0 || len(call.arguments)+len(text.value)>1048576 then messages_error(state,27,"invalid or excessive tool input") else
+        if len(text.value)==0 then messages_quiet(state) else
+        let grown=call with { arguments=concat(call.arguments,text.value) } in
+        messages_one(state with { calls=vec_set(state.calls,slot,grown) },"tool_delta",text.value,grown,json_value_null()) else messages_quiet(state) }
+private fn messages_stopped(move state:Messages,doc:Json) -> MessagesFeed
+  = let index=json_int(provider_member(doc,"index")) in let at=messages_block_at(state.blocks,if index.ok then index.value else -1) in
+    match vec_get(state.blocks,at) { None => messages_error(state,71,"stop for an unknown content block"),Some(block) =>
+      if !block.open || vec_len(state.items)>=128 then messages_error(state,71,"invalid content block stop") else
+      let closed=state with { blocks=vec_set(state.blocks,at,block with { open=false }) } in let empty=provider_empty_call() in
+      if block.kind==2 then
+        let slot=messages_call_at(closed.calls,block.index) in let call=provider_at(closed.calls,slot) in
+        let text=if len(str_trim(call.arguments))==0 then "{}" else call.arguments in let input=json_parse(text) in
+        if slot<0 || !input.ok || input.value.kind!=6 then messages_error(closed,71,"tool input is not a JSON object") else
+        let done=call with { arguments=text,done=true } in
+        let item=json_parse(concat("{\"type\":\"tool_use\",\"id\":",json_quote(call.id),",\"name\":",json_quote(call.name),",\"input\":",json_encode(input.value),"}")).value in
+        messages_one(closed with { calls=vec_set(closed.calls,slot,done),items=vec_push(closed.items,item) },"item_done","",done,item) else
+      let item=if block.kind==1 then json_parse(concat("{\"type\":\"text\",\"text\":",json_quote(block.text),"}")).value else
+        if block.kind==3 then json_parse(concat("{\"type\":\"thinking\",\"thinking\":",json_quote(block.text),",\"signature\":",json_quote(block.signature),"}")).value else block.start in
+      messages_one(closed with { items=vec_push(closed.items,item) },"item_done","",empty,item) }
+fn messages_event(move state:Messages,event:SSEEvent) -> MessagesFeed
+  = if state.failed then messages_error(state,9,"provider stream already failed") else
+    if state.terminal then messages_error(state,71,"event after the end of the message") else
+    let parsed=json_parse(event.data) in let doc=parsed.value in let kind=provider_text(doc,"type") in
+    if !parsed.ok || doc.kind!=6 || !kind.ok then messages_error(state,71,"invalid provider event") else
+    if str_equal(kind.value,"ping") then messages_quiet(state) else
+    if str_equal(kind.value,"error") then
+      let reason=provider_text(provider_member(doc,"error"),"type") in messages_error(state,5,if reason.ok then concat("provider error: ",reason.value) else "provider error") else
+    if str_equal(kind.value,"message_start") then
+      let message=provider_member(doc,"message") in let id=provider_text(message,"id") in
+      if !id.ok || len(id.value)==0 || len(state.id)!=0 then messages_error(state,71,"invalid provider message identity") else
+      messages_one(state with { id=id.value },"created","",provider_empty_call(),message) else
+    if len(state.id)==0 then messages_error(state,71,"provider stream missing message_start") else
+    if str_equal(kind.value,"content_block_start") then messages_started(state,doc) else
+    if str_equal(kind.value,"content_block_delta") then messages_changed(state,doc) else
+    if str_equal(kind.value,"content_block_stop") then messages_stopped(state,doc) else
+    if str_equal(kind.value,"message_delta") then
+      let reason=provider_text(provider_member(doc,"delta"),"stop_reason") in messages_quiet(if reason.ok then state with { stop=reason.value } else state) else
+    if str_equal(kind.value,"message_stop") then
+      let open=loop(i=0,found=false) while !found && i<vec_len(state.blocks) next(i+1,match vec_get(state.blocks,i) { None => false,Some(block) => block.open }) yield found in
+      if open || len(state.stop)==0 then messages_error(state,71,"message ended with an open block or no stop reason") else
+      let ready=if str_equal(state.stop,"tool_use") then provider_calls_ready(state.calls,vec_empty::<ProviderEvent>()) else vec_empty::<ProviderEvent>() in
+      MessagesFeed { state=state with { terminal=true },ok=true,error=no_error(),
+        events=vec_push(ready,ProviderEvent { kind="completed",text=state.stop,call=provider_empty_call(),value=json_value_null() }) } else messages_quiet(state)
+; The request body. system may be empty. tools are Anthropic tool definitions
+; (name, description, input_schema). options is an object of further members,
+; for example {"thinking":{"type":"adaptive","display":"summarized"}}; it must
+; not repeat a member set here.
+fn messages_request(model:Arr u8 n,max_tokens:i64,system:Arr u8 _,messages:Json,tools:Json,options:Json) -> BytesResult
+  = if n==0 || n>256 || max_tokens<1 || messages.kind!=5 || tools.kind!=5 || options.kind!=6 then bytes_error(22,"invalid Messages request",0) else
+    bytes_ok(concat("{\"model\":",json_quote(model),",\"max_tokens\":",int_text(max_tokens),",\"stream\":true",
+      if len(system)>0 then concat(",\"system\":",json_quote(system)) else "",",\"messages\":",json_encode(messages),
+      concat(if json_array_len(tools)>0 then concat(",\"tools\":",json_encode(tools)) else "",provider_options(options),"}")))
+; The headers of a request made with an API key.
+fn messages_headers(key:Arr u8 _) -> Arr HttpHeader _
+  = arr(i in 0..3) if i==0 then HttpHeader { name="Content-Type",value="application/json" } else if i==1 then HttpHeader { name="x-api-key",value=key } else
+      HttpHeader { name="anthropic-version",value="2026-10-21" }
+; The assistant turn as received, to append to the conversation.
+fn messages_assistant(state:Messages) -> JsonResult
+  = json_parse(concat("{\"role\":\"assistant\",\"content\":",json_encode(provider_values(state.items)),"}"))
+fn messages_tool_result(call_id:Arr u8 n,output:Arr u8 _,failed:bool) -> JsonResult
+  = if n==0 then JsonResult { ok=false,value=json_value_null(),error=Error { code=22,message="empty tool call ID",position=0 } } else
+    json_parse(concat("{\"type\":\"tool_result\",\"tool_use_id\":",json_quote(call_id),",\"content\":",json_quote(output),if failed then ",\"is_error\":true}" else "}"))
+; The conversation so far, the assistant turn, and every tool result in one user turn.
+fn messages_continue(messages:Json,state:Messages,results:Json) -> JsonResult
+  = let assistant=messages_assistant(state) in
+    if messages.kind!=5 || results.kind!=5 || !assistant.ok || !state.terminal || state.failed then JsonResult { ok=false,value=json_value_null(),error=Error { code=22,message="continuation requires a finished message and arrays",position=0 } } else
+    let user=json_parse(concat("{\"role\":\"user\",\"content\":",json_encode(results),"}")) in
+    provider_append(messages,arr(i in 0..2) if i==0 then assistant.value else user.value)
+
+; ---- OpenAI-style chat completions, streaming ----
+;
+; The stream of POST /v1/chat/completions with "stream":true, as OpenAI and the
+; many servers that copy it send it. The same event kinds: created, text,
+; thinking (a server's reasoning_content), tool_start, tool_delta, tool_ready,
+; completed (its text is the finish reason). The stream ends with [DONE];
+; tool calls are marked ready only then, and not after "length" or
+; "content_filter". Only the first choice is read.
+; Limits: 32 tool calls, 1 MiB of arguments per call, 1 MiB of text.
+sealed type Chat = { id:Arr u8 _,text:Arr u8 _,calls:Vec<ProviderCall>,finish:Arr u8 _,text_bytes:i64,terminal:bool,failed:bool }
+type ChatFeed = { state:Chat,events:Vec<ProviderEvent>,ok:bool,error:Error }
+fn chat_new() -> Chat = Chat { id="",text="",calls=vec_empty::<ProviderCall>(),finish="",text_bytes=0,terminal=false,failed=false }
+fn chat_finish_reason(borrow state:Chat) -> Arr u8 _ = str_slice(state.finish,0,len(state.finish))
+private fn chat_error(move state:Chat,code:i64,message:Arr u8 _) -> ChatFeed
+  = ChatFeed { state=state with { failed=true,terminal=true },events=vec_empty::<ProviderEvent>(),ok=false,error=Error { code=code,message=message,position=0 } }
+private fn chat_fail(move feed:ChatFeed,code:i64,message:Arr u8 _) -> ChatFeed = chat_error(feed.state,code,message)
+private fn chat_add(move feed:ChatFeed,kind:Arr u8 _,text:Arr u8 _,call:ProviderCall) -> ChatFeed
+  = feed with { events=vec_push(feed.events,ProviderEvent { kind=kind,text=text,call=call,value=json_value_null() }) }
+private fn chat_call(move feed:ChatFeed,entry:Json) -> ChatFeed
+  = let index=json_int(provider_member(entry,"index")) in let function=provider_member(entry,"function") in
+    if !index.ok || index.value<0 then chat_fail(feed,71,"invalid tool call fragment") else
+    let slot=messages_call_at(feed.state.calls,index.value) in
+    let id=provider_text(entry,"id") in let name=provider_text(function,"name") in let part=provider_text(function,"arguments") in
+    if slot<0 && (!id.ok || len(id.value)==0 || !name.ok || len(name.value)==0 || vec_len(feed.state.calls)>=32) then chat_fail(feed,71,"invalid or excessive tool call") else
+    let opened=if slot>=0 then feed else
+      let call=ProviderCall { index=index.value,item=id.value,id=id.value,name=name.value,arguments="",done=false } in
+      chat_add(feed with { state=feed.state with { calls=vec_push(feed.state.calls,call) } },"tool_start","",call) in
+    let at=messages_call_at(opened.state.calls,index.value) in let call=provider_at(opened.state.calls,at) in
+    if !part.ok || len(part.value)==0 then opened else
+    if len(call.arguments)+len(part.value)>1048576 then chat_fail(opened,27,"excessive tool arguments") else
+    let grown=call with { arguments=concat(call.arguments,part.value) } in
+    chat_add(opened with { state=opened.state with { calls=vec_set(opened.state.calls,at,grown) } },"tool_delta",part.value,grown)
+private fn chat_text(move feed:ChatFeed,kind:Arr u8 _,text:Arr u8 _) -> ChatFeed
+  = if len(text)==0 then feed else
+    if feed.state.text_bytes+len(text)>1048576 then chat_fail(feed,27,"excessive provider text") else
+    chat_add(feed with { state=feed.state with { text_bytes=feed.state.text_bytes+len(text),text=if str_equal(kind,"text") then concat(feed.state.text,text) else feed.state.text } },kind,text,provider_empty_call())
+private fn chat_done(move state:Chat) -> ChatFeed
+  = if len(state.id)==0 || len(state.finish)==0 then chat_error(state,5,"chat stream ended without a finish reason") else
+    let checked=loop(i=0,calls=state.calls,valid=true) while valid && i<vec_len(calls) next(i+1,
+      let call=provider_at(calls,i) in vec_set(calls,i,call with { arguments=if len(str_trim(call.arguments))==0 then "{}" else call.arguments,done=true }),
+      let call=provider_at(calls,i) in let parsed=json_parse(if len(str_trim(call.arguments))==0 then "{}" else call.arguments) in parsed.ok && parsed.value.kind==6) yield (if valid then calls else vec_empty::<ProviderCall>()) in
+    let cut=str_equal(state.finish,"length") || str_equal(state.finish,"content_filter") in
+    if !cut && vec_len(checked)!=vec_len(state.calls) then chat_error(state,71,"tool arguments are not a JSON object") else
+    let ready=if cut then vec_empty::<ProviderEvent>() else provider_calls_ready(checked,vec_empty::<ProviderEvent>()) in
+    ChatFeed { state=state with { calls=if cut then state.calls else checked,terminal=true },ok=true,error=no_error(),
+      events=vec_push(ready,ProviderEvent { kind="completed",text=state.finish,call=provider_empty_call(),value=json_value_null() }) }
+fn chat_event(move state:Chat,event:SSEEvent) -> ChatFeed
+  = if state.failed then chat_error(state,9,"provider stream already failed") else
+    if state.terminal then chat_error(state,71,"event after the end of the stream") else
+    if str_equal(str_trim(event.data),"[DONE]") then chat_done(state) else
+    let parsed=json_parse(event.data) in let doc=parsed.value in
+    if !parsed.ok || doc.kind!=6 then chat_error(state,71,"invalid provider event") else
+    if provider_member(doc,"error").kind==6 then chat_error(state,5,"provider error") else
+    let id=provider_text(doc,"id") in
+    if len(state.id)==0 && (!id.ok || len(id.value)==0) then chat_error(state,71,"chat stream missing its identity") else
+    let first=len(state.id)==0 in
+    let begun=ChatFeed { state=if first then state with { id=id.value } else state,ok=true,error=no_error(),
+      events=if first then vec_push(vec_empty::<ProviderEvent>(),ProviderEvent { kind="created",text="",call=provider_empty_call(),value=doc }) else vec_empty::<ProviderEvent>() } in
+    let choice=json_array_get(provider_member(doc,"choices"),0) in if !choice.present then begun else
+    let delta=provider_member(choice.value,"delta") in
+    let thought=provider_text(delta,"reasoning_content") in let content=provider_text(delta,"content") in
+    let thinking=chat_text(begun,"thinking",if thought.ok then thought.value else "") in if !thinking.ok then thinking else
+    let texted=chat_text(thinking,"text",if content.ok then content.value else "") in if !texted.ok then texted else
+    let entries=json_array_values(provider_member(delta,"tool_calls")) in
+    let called=loop(i=0,feed=texted) while feed.ok && i<len(entries) next(i+1,check i>=0 && i<len(entries) in chat_call(feed,entries[i])) yield feed in
+    if !called.ok then called else
+    let reason=provider_text(choice.value,"finish_reason") in if reason.ok && len(reason.value)>0 then called with { state=called.state with { finish=reason.value } } else called
+; The request body. tools are chat-completions tool definitions
+; ({"type":"function","function":{...}}); options is an object of further members.
+fn chat_request(model:Arr u8 n,messages:Json,tools:Json,options:Json) -> BytesResult
+  = if n==0 || n>256 || messages.kind!=5 || tools.kind!=5 || options.kind!=6 then bytes_error(22,"invalid chat completions request",0) else
+    bytes_ok(concat("{\"model\":",json_quote(model),",\"stream\":true,\"messages\":",json_encode(messages),
+      if json_array_len(tools)>0 then concat(",\"tools\":",json_encode(tools)) else "",provider_options(options),"}"))
+fn chat_headers(key:Arr u8 _) -> Arr HttpHeader _
+  = arr(i in 0..2) if i==0 then HttpHeader { name="Content-Type",value="application/json" } else HttpHeader { name="Authorization",value=concat("Bearer ",key) }
+; The assistant message as received, to append to the conversation.
+fn chat_assistant(state:Chat) -> JsonResult
+  = let calls=loop(i=0,out="") while i<vec_len(state.calls) next(i+1,
+      let call=provider_at(state.calls,i) in concat(out,if i>0 then "," else "","{\"id\":",json_quote(call.id),",\"type\":\"function\",\"function\":{\"name\":",json_quote(call.name),",\"arguments\":",json_quote(call.arguments),"}}")) yield out in
+    json_parse(concat("{\"role\":\"assistant\",\"content\":",if len(state.text)>0 then json_quote(state.text) else "null",
+      if vec_len(state.calls)>0 then concat(",\"tool_calls\":[",calls,"]") else "","}"))
+fn chat_tool_result(call_id:Arr u8 n,output:Arr u8 _) -> JsonResult
+  = if n==0 then JsonResult { ok=false,value=json_value_null(),error=Error { code=22,message="empty tool call ID",position=0 } } else
+    json_parse(concat("{\"role\":\"tool\",\"tool_call_id\":",json_quote(call_id),",\"content\":",json_quote(output),"}"))
+; The conversation so far, the assistant message, and one tool message per result.
+fn chat_continue(messages:Json,state:Chat,results:Json) -> JsonResult
+  = let assistant=chat_assistant(state) in
+    if messages.kind!=5 || results.kind!=5 || !assistant.ok || !state.terminal || state.failed then JsonResult { ok=false,value=json_value_null(),error=Error { code=22,message="continuation requires a finished stream and arrays",position=0 } } else
+    let rest=json_array_values(results) in provider_append(messages,arr(i in 0..(len(rest)+1)) if i==0 then assistant.value else check i-1>=0 && i-1<len(rest) in rest[i-1])
+
+; ---- One streaming driver for the three decoders ----
+;
+; provider: 1 OpenAI Responses, 2 Anthropic Messages, 3 chat completions.
+; provider_http_start posts the body and checks for an event stream;
+; provider_http_read returns the next events (possibly none) until done.
+; A stream that ends before its message does is an error.
+type ProviderHTTP<C> = { io:HttpIO<C>,reader:HttpReader,sse:SSE,provider:i64,responses:Responses,messages:Messages,chat:Chat,events:Vec<ProviderEvent>,ok:bool,done:bool,error:Error }
+effect(net,time,process) fn provider_http_start<C>(io:HttpIO<C>,provider:i64,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ProviderHTTP<C>
+  = let reader=http_start_io(io,"POST",path,host,body,deadline,16777216,headers) in
+    let content=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(content.value)) in
+    let valid=provider>=1 && provider<=3 && reader.ok && reader.status==200 && content.ok && (str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) in
+    ProviderHTTP::<C> { io=io,reader=reader,sse=sse_new(),provider=provider,responses=responses_new(),messages=messages_new(),chat=chat_new(),events=vec_empty::<ProviderEvent>(),ok=valid,done= !valid,
+      error=if valid then no_error() else if !reader.ok then reader.error else Error { code=if provider<1 || provider>3 then 22 else reader.status,message="provider rejected request or did not return SSE",position=0 } }
+private fn provider_http_merge(move out:Vec<ProviderEvent>,more:Vec<ProviderEvent>) -> Vec<ProviderEvent>
+  = loop(j=0,out=out) while j<vec_len(more) next(j+1,match vec_get(more,j) { None => out,Some(e) => vec_push(out,e) }) yield out
+private fn provider_http_event<C>(move state:ProviderHTTP<C>,event:SSEEvent) -> ProviderHTTP<C>
+  = if state.provider==1 then let fed=responses_event(state.responses,event) in state with { responses=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error } else
+    if state.provider==2 then let fed=messages_event(state.messages,event) in state with { messages=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error } else
+      let fed=chat_event(state.chat,event) in state with { chat=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error }
+private fn provider_http_terminal<C>(borrow state:ProviderHTTP<C>) -> bool
+  = if state.provider==1 then state.responses.terminal else if state.provider==2 then state.messages.terminal else state.chat.terminal
+effect(net,time,process) fn provider_http_read<C>(move state:ProviderHTTP<C>,deadline:i64) -> ProviderHTTP<C>
+  = if !state.ok || state.done then state with { events=vec_empty::<ProviderEvent>() } else
+    let reader=http_read_next_io(state.io,state.reader,deadline) in
+    if !reader.ok then state with { reader=reader,ok=false,done=true,error=reader.error,events=vec_empty::<ProviderEvent>() } else
+    let fed=sse_feed(state.sse,reader.chunk,4194304) in
+    if !fed.ok then state with { reader=reader,ok=false,done=true,error=Error { code=27,message="SSE event limit",position=0 },events=vec_empty::<ProviderEvent>() } else
+    let current=loop(i=0,state=state with { reader=reader,sse=fed.state,events=vec_empty::<ProviderEvent>() }) while state.ok && !provider_http_terminal(state) && i<vec_len(fed.events) next(i+1,
+      match vec_get(fed.events,i) { None => state,Some(event) => provider_http_event(state,event) }) yield state in
+    let terminal=provider_http_terminal(current) in
+    if current.ok && current.reader.done && !terminal then current with { ok=false,done=true,error=Error { code=5,message="truncated provider stream",position=0 } } else
+      current with { done=current.reader.done || terminal || !current.ok }
