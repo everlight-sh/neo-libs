@@ -1,0 +1,71 @@
+import "std:vec"
+import "pkg:providers" as provider
+import "std:https_client"
+import "std:arena"
+import "std:json"
+import "std:io"
+; provider_bench PORT COUNT keep|close: COUNT chat-completion requests to a local
+; peer, on one kept connection or on a new connection each, and the bytes of
+; text received. For measuring CPU per request and peak memory from outside.
+type Turn = { text:i64,open:bool,ok:bool }
+private fn text_bytes(events:Vec<provider::ProviderEvent>) -> i64
+  = loop(j=0,total=0) while j<vec_len(events) next(j+1,match vec_get(events,j) { None => total,Some(item) => total+len(item.text) }) yield total
+private effect(fs,net,time,process) fn turn(io:HttpIO<SocketHTTPCapture>,body:Arr u8 _,deadline:i64,keep:bool) -> Turn
+  = let started=if keep then provider::provider_http_start_keepalive(io,3,"localhost","/v1/chat/completions",body,provider::chat_headers("test-key"),deadline)
+      else provider::provider_http_start(io,3,"localhost","/v1/chat/completions",body,provider::chat_headers("test-key"),deadline) in
+    loop(state=started,seen=0) while state.ok && !state.done next(provider::provider_http_read(state,deadline),seen+text_bytes(state.events))
+      yield (let total=seen+text_bytes(state.events) in let good=state.ok in
+        let finished=provider::provider_http_finish(state,deadline) in Turn { text=total,open=provider::provider_http_reusable(finished),ok=good })
+; Stages of the same work, for finding where the time goes: level 1 reads the body, 2 also splits events, 3 also parses each event's JSON.
+import "std:sse"
+type Decoders = { top:JsonFieldDecoder,choice:JsonFieldDecoder,delta:JsonFieldDecoder }
+private fn decoders() -> Decoders = Decoders { top=json_field_decoder(arr(i in 0..2) if i==0 then "error" else "choices"),choice=json_field_decoder(arr(i in 0..2) if i==0 then "delta" else "finish_reason"),
+    delta=json_field_decoder(arr(i in 0..3) if i==0 then "reasoning_content" else if i==1 then "content" else "tool_calls") }
+private fn one_event(borrow data:Arr u8 _,level:i64,borrow d:Decoders) -> i64
+  = if level<3 then len(data) else if level==3 then (let doc=json_parse(data) in if doc.ok then len(data) else 0) else
+    let top=json_decode_object(data,d.top) in if level==5 then (if top.ok then 1 else 0) else
+    let choices=json_field_view(top,1) in let first=if choices.kind==5 then json_decode_next(json_decode_array(choices.raw,d.choice),d.choice) else json_decode_array("",d.choice) in
+    if level==6 then (if first.ok then 1 else 0) else
+    let delta_view=json_field_view(first,0) in let delta=if delta_view.kind==6 then json_decode_object(delta_view.raw,d.delta) else json_decode_object("",d.delta) in
+    let content=json_field_text(delta,1) in if content.ok then len(content.value) else 0
+private fn parsed_bytes(events:Vec<SSEEvent>,level:i64) -> i64
+  = let d=decoders() in loop(j=0,total=0) while j<vec_len(events) next(j+1,match vec_get(events,j) { None => total,Some(e) => total+one_event(e.data,level,d) }) yield total
+; Level 4: the chat decoder on each event, without the HTTP driver around it.
+type Decoded = { chat:provider::Chat,total:i64 }
+private fn decoded(move d:Decoded,events:Vec<SSEEvent>) -> Decoded
+  = loop(j=0,d=d) while j<vec_len(events) next(j+1,match vec_get(events,j) { None => d,Some(e) => (let total=d.total in let fed=provider::chat_event(d.chat,e) in Decoded { chat=fed.state,total=total+text_bytes(fed.events) }) }) yield d
+type Stage4 = { reader:HttpReader,sse:SSE,d:Decoded }
+private effect(fs,net,time,process) fn stage4_step(io:HttpIO<SocketHTTPCapture>,move s:Stage4,deadline:i64) -> Stage4
+  = let reader=http_read_next_io(io,s.reader,deadline) in let fed=sse_feed(s.sse,reader.chunk,1048576) in Stage4 { reader=reader,sse=fed.state,d=decoded(s.d,fed.events) }
+private effect(fs,net,time,process) fn staged4(port:i64,count:i64,body:Arr u8 _,deadline:i64) -> i64
+  = using arena=new_arena(4) in using socket=tcp_connect("127.0.0.1",port,deadline) in
+    let status=socket_status(socket) in check status.ok in let io=http_socket_transport(adopt(socket,arena)) in
+    loop(i=0,total=0) while i<count next(i+1,
+      let started=http_start_keepalive_io(io,"POST","/v1/chat/completions","localhost",body,deadline,16777216,provider::chat_headers("test-key")) in
+      let done=loop(s=Stage4 { reader=started,sse=sse_new(),d=Decoded { chat=provider::chat_new(),total=0 } }) while s.reader.ok && !s.reader.done next(stage4_step(io,s,deadline)) yield s in total+done.d.total) yield total
+type Stage = { reader:HttpReader,sse:SSE,total:i64 }
+private effect(fs,net,time,process) fn stage_step(io:HttpIO<SocketHTTPCapture>,move s:Stage,deadline:i64,level:i64) -> Stage
+  = let reader=http_read_next_io(io,s.reader,deadline) in
+    if level<2 then Stage { reader=reader,sse=s.sse,total=s.total+len(reader.chunk) } else
+    let fed=sse_feed(s.sse,reader.chunk,1048576) in Stage { reader=reader,sse=fed.state,total=s.total+parsed_bytes(fed.events,level) }
+private effect(fs,net,time,process) fn staged(port:i64,count:i64,body:Arr u8 _,deadline:i64,level:i64) -> i64
+  = using arena=new_arena(4) in using socket=tcp_connect("127.0.0.1",port,deadline) in
+    let status=socket_status(socket) in check status.ok in let io=http_socket_transport(adopt(socket,arena)) in
+    loop(i=0,total=0) while i<count next(i+1,
+      let started=http_start_keepalive_io(io,"POST","/v1/chat/completions","localhost",body,deadline,16777216,provider::chat_headers("test-key")) in
+      let done=loop(s=Stage { reader=started,sse=sse_new(),total=0 }) while s.reader.ok && !s.reader.done next(stage_step(io,s,deadline,level)) yield s in total+done.total) yield total
+private effect(fs,net,time,process) fn kept(port:i64,count:i64,body:Arr u8 _,deadline:i64) -> i64
+  = using arena=new_arena(4) in using socket=tcp_connect("127.0.0.1",port,deadline) in
+    let status=socket_status(socket) in check status.ok in let io=http_socket_transport(adopt(socket,arena)) in
+    let done=loop(i=0,t=Turn { text=0,open=true,ok=true }) while i<count && t.open && t.ok next(i+1,let one=turn(io,body,deadline,true) in Turn { text=t.text+one.text,open=one.open,ok=one.ok }) yield t in
+    if done.ok && done.open then done.text else 0-1
+private effect(fs,net,time,process) fn once(port:i64,body:Arr u8 _,deadline:i64) -> i64
+  = using arena=new_arena(4) in using socket=tcp_connect("127.0.0.1",port,deadline) in
+    let status=socket_status(socket) in check status.ok in let one=turn(http_socket_transport(adopt(socket,arena)),body,deadline,false) in if one.ok then one.text else 0-1000000000
+effect(fs,net,env,time,process) fn main() -> unit
+  = let port=int_parse(cli_arg(1).value).value in let count=int_parse(cli_arg(2).value).value in let keep=str_equal(cli_arg(3).value,"keep") in
+    let history=json_parse("[{\"role\":\"user\",\"content\":\"Summarise the plan in a few paragraphs.\"}]").value in let none=json_parse("[]").value in let plain=json_parse("{}").value in
+    let body=provider::chat_request("some-model",history,none,plain) in check body.ok in let timer=deadline_after(600000) in
+    let level=if str_equal(cli_arg(3).value,"raw") then 1 else if str_equal(cli_arg(3).value,"sse") then 2 else if str_equal(cli_arg(3).value,"json") then 3 else if str_equal(cli_arg(3).value,"top") then 5 else if str_equal(cli_arg(3).value,"choice") then 6 else if str_equal(cli_arg(3).value,"delta") then 7 else 0 in
+    let total=if str_equal(cli_arg(3).value,"chat") then staged4(port,count,body.value,timer.value) else if level>0 then staged(port,count,body.value,timer.value,level) else if keep then kept(port,count,body.value,timer.value) else loop(i=0,total=0) while i<count next(i+1,total+once(port,body.value,timer.value)) yield total in
+    let out=print_out(concat(int_text(total),"\n")) in noop()

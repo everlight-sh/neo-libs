@@ -1,0 +1,99 @@
+import "pkg:sip" as sip
+import "std:io"
+import "std:strings"
+; sip_check MODE [args] < input: prints what the sip package makes of it.
+private fn found(f:sip::SipFound) -> Arr u8 _ = if f.present then concat("[",f.value,"]") else "-"
+private fn show(m:sip::SipMessage) -> Arr u8 _
+  = let headers=m.headers in let vias=sip::sip_headers(m,"v") in let via=sip::sip_via(sip::sip_text_at(vias,0)) in
+    let from=sip::sip_address(sip::sip_header(m,"f").value) in let cseq=sip::sip_cseq(m) in let uri=sip::sip_uri(if m.request then m.uri else from.uri) in
+    let contacts=sip::sip_headers(m,"Contact") in
+    concat(if m.request then concat("request ",m.method," ",m.uri,"\n") else concat("response ",int_text(m.status)," ",m.reason,"\n"),
+      loop(i=0,out="") while i<len(headers) next(i+1,let h=sip::sip_header_at(headers,i) in concat(out,"header ",h.name,"=",h.value,"\n")) yield out,
+      "vias ",int_text(len(vias))," top ",via.transport," ",via.host," ",int_text(via.port)," branch ",found(sip::sip_parameter(via.parameters,"branch"))," rport ",found(sip::sip_parameter(via.parameters,"rport")),"\n",
+      "from display [",from.display,"] uri [",from.uri,"] tag [",sip::sip_tag(sip::sip_header(m,"From").value),"]\n",
+      "cseq ",int_text(cseq.number)," ",cseq.method,"\n",
+      "uri ",uri.scheme," user [",uri.user,"] host [",uri.host,"] port ",int_text(uri.port)," params [",uri.parameters,"] transport ",found(sip::sip_parameter(uri.parameters,"transport"))," headers [",uri.headers,"] text ",sip::sip_uri_text(uri),"\n",
+      loop(i=0,out="") while i<len(contacts) next(i+1,concat(out,"contact [",sip::sip_address(sip::sip_text_at(contacts,i)).uri,"] params [",sip::sip_address(sip::sip_text_at(contacts,i)).parameters,"]\n")) yield out,
+      "key ",sip::sip_transaction_key(m),"\nbody ",int_text(len(m.body)),"\n")
+private fn invite() -> sip::SipMessage
+  = sip::sip_with_body(sip::sip_with_header(sip::sip_request("INVITE","sip:bob@biloxi.example.com",sip::sip_via_text("UDP","client.atlanta.example.com",5060,"z9hG4bK74bf9"),
+      "\"Alice\" <sip:alice@atlanta.example.com>;tag=9fxced76sl","<sip:bob@biloxi.example.com>","3848276298220188511@atlanta.example.com",1),"Contact","<sip:alice@client.atlanta.example.com>"),"application/sdp","v=0\r\n")
+private fn options() -> sip::SipMessage
+  = sip::sip_request("OPTIONS","sip:carol@chicago.example.com",sip::sip_via_text("UDP","client.atlanta.example.com",5060,"z9hG4bKhjhs8ass877"),"<sip:alice@atlanta.example.com>;tag=1928301774","<sip:carol@chicago.example.com>","a84b4c76e66710",63104)
+private fn mark(step:sip::SipStep,now:i64) -> Arr u8 _
+  = concat("t=",int_text(now)," state ",int_text(step.transaction.state),if len(step.send)>0 then concat(" send ",str_slice(step.send,0,sip::sip_find(step.send,13,0))) else "",if step.deliver then " deliver" else "",if step.timeout then " timeout" else "","\n")
+; Let the clock run until the transaction ends or the limit passes, printing every action.
+private fn run(t:sip::SipTransaction,from:i64,limit:i64) -> Arr u8 _
+  = loop(t=t,now=from,out="",going=true) while going
+      next(sip::sip_tick(t,if sip::sip_wake(t)<0 || sip::sip_wake(t)>limit then limit else sip::sip_wake(t)).transaction,
+        if sip::sip_wake(t)<0 || sip::sip_wake(t)>limit then limit else sip::sip_wake(t),
+        (let at=if sip::sip_wake(t)<0 || sip::sip_wake(t)>limit then limit else sip::sip_wake(t) in if sip::sip_wake(t)<0 || sip::sip_wake(t)>limit then out else concat(out,mark(sip::sip_tick(t,at),at))),
+        sip::sip_wake(t)>=0 && sip::sip_wake(t)<=limit) yield concat(out,"end state ",int_text(t.state)," wake ",int_text(sip::sip_wake(t)),"\n")
+private fn after(t:sip::SipTransaction,limit:i64) -> sip::SipTransaction
+  = loop(t=t,going=true) while going next(if sip::sip_wake(t)>=0 && sip::sip_wake(t)<=limit then sip::sip_tick(t,sip::sip_wake(t)).transaction else t,sip::sip_wake(t)>=0 && sip::sip_wake(t)<=limit) yield t
+private fn scenario(name:Arr u8 n) -> Arr u8 _
+  = if str_equal(name,"client-invite-lost") then let s=sip::sip_client_start(invite(),false,0) in concat(mark(s,0),run(s.transaction,0,100000))
+    else if str_equal(name,"client-invite-reliable-lost") then let s=sip::sip_client_start(invite(),true,0) in concat(mark(s,0),run(s.transaction,0,100000))
+    else if str_equal(name,"client-invite-refused") then
+      let s=sip::sip_client_start(invite(),false,0) in let ringing=sip::sip_client_receive(after(s.transaction,700),sip::sip_response(invite(),180,"a6c85cf"),700) in
+      let busy=sip::sip_client_receive(ringing.transaction,sip::sip_response(invite(),486,"a6c85cf"),900) in let again=sip::sip_client_receive(busy.transaction,sip::sip_response(invite(),486,"a6c85cf"),1400) in
+      concat(mark(s,0),run(s.transaction,0,700),mark(ringing,700),mark(busy,900),"ack:\n",busy.send,mark(again,1400),run(again.transaction,1400,100000))
+    else if str_equal(name,"client-invite-answered") then
+      let s=sip::sip_client_start(invite(),false,0) in let ok=sip::sip_client_receive(s.transaction,sip::sip_response(invite(),200,"a6c85cf"),300) in
+      let again=sip::sip_client_receive(ok.transaction,sip::sip_response(invite(),200,"a6c85cf"),800) in concat(mark(s,0),mark(ok,300),mark(again,800),run(again.transaction,800,100000))
+    else if str_equal(name,"client-other-lost") then let s=sip::sip_client_start(options(),false,0) in concat(mark(s,0),run(s.transaction,0,100000))
+    else if str_equal(name,"client-other-slow") then
+      let s=sip::sip_client_start(options(),false,0) in let trying=sip::sip_client_receive(after(s.transaction,600),sip::sip_response(options(),100,""),600) in
+      let ok=sip::sip_client_receive(after(trying.transaction,9000),sip::sip_response(options(),200,"t1"),9000) in
+      concat(mark(s,0),run(s.transaction,0,600),mark(trying,600),run(trying.transaction,600,9000),mark(ok,9000),mark(sip::sip_client_receive(ok.transaction,sip::sip_response(options(),200,"t1"),9100),9100),run(ok.transaction,9000,100000))
+    else if str_equal(name,"server-invite-refused") then
+      let s=sip::sip_server_start(invite(),false,0) in let ringing=sip::sip_server_respond(s.transaction,sip::sip_response(invite(),180,"s1"),50) in
+      let repeat=sip::sip_server_receive(ringing.transaction,invite(),500) in let busy=sip::sip_server_respond(repeat.transaction,sip::sip_response(invite(),486,"s1"),800) in
+      let waited=after(busy.transaction,2400) in let ack=sip::sip_server_receive(waited,sip::sip_ack(invite(),sip::sip_response(invite(),486,"s1")),2400) in
+      concat(mark(s,0),mark(ringing,50),mark(repeat,500),mark(busy,800),run(busy.transaction,800,2400),mark(ack,2400),run(ack.transaction,2400,100000))
+    else if str_equal(name,"server-invite-unacknowledged") then
+      let s=sip::sip_server_start(invite(),false,0) in let busy=sip::sip_server_respond(s.transaction,sip::sip_response(invite(),486,"s1"),0) in concat(mark(busy,0),run(busy.transaction,0,100000))
+    else if str_equal(name,"server-invite-answered") then
+      let s=sip::sip_server_start(invite(),false,0) in let ok=sip::sip_server_respond(s.transaction,sip::sip_response(invite(),200,"s1"),100) in
+      let repeat=sip::sip_server_receive(ok.transaction,invite(),600) in let ack=sip::sip_server_receive(repeat.transaction,sip::sip_request("ACK","sip:bob@biloxi.example.com","SIP/2.0/UDP h;branch=z9hG4bKnew","a","b","c",1),700) in
+      concat(mark(ok,100),mark(repeat,600),mark(ack,700),run(ack.transaction,700,100000))
+    else if str_equal(name,"server-other") then
+      let s=sip::sip_server_start(options(),false,0) in let early=sip::sip_server_receive(s.transaction,options(),500) in
+      let ok=sip::sip_server_respond(early.transaction,sip::sip_response(options(),200,"s2"),600) in let repeat=sip::sip_server_receive(ok.transaction,options(),1500) in
+      let late=sip::sip_server_respond(repeat.transaction,sip::sip_response(options(),500,"s2"),1600) in
+      concat(mark(s,0),mark(early,500),mark(ok,600),mark(repeat,1500),mark(late,1600),run(late.transaction,1600,100000))
+    else if str_equal(name,"cancel") then sip::sip_text(sip::sip_cancel(sip::sip_with_header(invite(),"Route","<sip:proxy.example.com;lr>")))
+    else if str_equal(name,"dialog") then
+      let request=invite() in
+      let answer=sip::sip_with_header(sip::sip_with_header_first(sip::sip_with_header_first(sip::sip_response(request,200,"314159"),"Record-Route","<sip:p2.example.com;lr>"),"Record-Route","<sip:p1.example.com;lr>"),"Contact","<sip:bob@192.0.2.4:5070;transport=udp>") in
+      let d=sip::sip_dialog_caller(request,answer) in let ack=sip::sip_dialog_ack(d,"SIP/2.0/UDP client.atlanta.example.com:5060;branch=z9hG4bKack") in
+      let info=sip::sip_dialog_request(d,"INFO","SIP/2.0/UDP client.atlanta.example.com:5060;branch=z9hG4bKinfo") in let bye=sip::sip_dialog_request(info.dialog,"BYE","SIP/2.0/UDP client.atlanta.example.com:5060;branch=z9hG4bKbye") in
+      ; The other side: Record-Route arrives in the INVITE; its first hop here is a strict router.
+      let arrived=sip::sip_with_header(sip::sip_with_header(request,"Record-Route","<sip:strict.example.com>"),"Record-Route","<sip:p1.example.com;lr>") in
+      let callee=sip::sip_dialog_callee(arrived,sip::sip_response(arrived,200,"314159")) in let theirs=sip::sip_dialog_request(callee,"BYE","SIP/2.0/UDP 192.0.2.4:5070;branch=z9hG4bKb2") in
+      let got=sip::sip_dialog_receive(d,sip::sip_request("INFO","sip:alice@client.atlanta.example.com","SIP/2.0/UDP x;branch=z9hG4bKq","<sip:bob@biloxi.example.com>;tag=314159","<sip:alice@atlanta.example.com>;tag=9fxced76sl","3848276298220188511@atlanta.example.com",7)) in
+      let stale=sip::sip_dialog_receive(got.dialog,sip::sip_request("INFO","sip:x","SIP/2.0/UDP x;branch=z9hG4bKr","a","b","c",7)) in
+      let ended=sip::sip_dialog_receive(stale.dialog,sip::sip_request("BYE","sip:x","SIP/2.0/UDP x;branch=z9hG4bKs","a","b","c",8)) in let gone=sip::sip_dialog_receive(ended.dialog,sip::sip_request("INFO","sip:x","SIP/2.0/UDP x;branch=z9hG4bKt","a","b","c",9)) in
+      concat("caller ",if d.ok then "ok" else "no"," state ",int_text(d.state)," key ",sip::sip_dialog_key(d)," same ",if str_equal(sip::sip_dialog_key(d),sip::sip_dialog_key_of(answer)) then "yes" else "no","\n",sip::sip_text(ack),"--\n",sip::sip_text(info.message),"--\n",sip::sip_text(bye.message),
+        "-- callee ",if callee.ok then "ok" else "no"," key ",sip::sip_dialog_key(callee)," same ",if str_equal(sip::sip_dialog_key(callee),sip::sip_dialog_key_of(bye.message)) then "yes" else "no","\n",sip::sip_text(theirs.message),
+        "-- receive ",int_text(got.status)," ",int_text(stale.status)," ",int_text(ended.status)," state ",int_text(ended.dialog.state)," ",int_text(gone.status)," early ",if sip::sip_dialog_caller(request,sip::sip_response(request,180,"")).ok then "dialog" else "none",
+        " dtmf [",sip::sip_dtmf_signal(sip::sip_dtmf_body("#",160)),"]\n")
+    else "unknown scenario\n"
+effect(fs,env) fn main() -> unit
+  = let mode=cli_arg(1).value in
+    if str_equal(mode,"scenario") then let out=print_out(scenario(cli_arg(2).value)) in noop() else
+    if str_equal(mode,"digest") then
+      let out=print_out(concat(sip::sip_digest(cli_arg(2).value,cli_arg(3).value,cli_arg(4).value,cli_arg(5).value,cli_arg(6).value,cli_arg(7).value,cli_arg(8).value,cli_arg(9).value,cli_arg(10).value,cli_arg(11).value),"\n")) in noop() else
+    let read=file_read(0,1048576) in check read.ok in
+    if str_equal(mode,"frame") then let f=sip::sip_frame(read.value) in let out=print_out(concat(if f.bad then "bad" else if f.complete then "complete" else "more"," ",int_text(f.used),"\n")) in noop() else
+    if str_equal(mode,"list") then let parts=sip::sip_list(read.value) in let out=print_out(loop(i=0,out="") while i<len(parts) next(i+1,concat(out,"[",sip::sip_text_at(parts,i),"]\n")) yield out) in noop() else
+    if str_equal(mode,"answer") then
+      let challenge=sip::sip_challenge(read.value) in if !challenge.ok then let out=print_out("bad challenge\n") in noop() else
+      let value=sip::sip_authorization(challenge,"alice","secret","INVITE","sip:bob@example.com","0a4f113b",1) in let c=sip::sip_credentials(value) in
+      let out=print_out(concat(value,"\n",if sip::sip_credentials_valid(c,"INVITE","secret") then "valid" else "invalid"," ",if sip::sip_credentials_valid(c,"INVITE","Secret") then "valid" else "invalid"," ",
+        if sip::sip_credentials_valid(c,"BYE","secret") then "valid" else "invalid","\n")) in noop() else
+    let parsed=sip::sip_parse(read.value) in
+    if !parsed.ok then let out=print_out(concat("error: ",parsed.error.message,"\n")) in noop() else
+    if str_equal(mode,"show") then let out=print_out(show(parsed.value)) in noop() else
+    if str_equal(mode,"respond") then let out=print_out(sip::sip_text(sip::sip_response(parsed.value,180,"8321234356"))) in noop() else
+    let out=print_out(concat(sip::sip_text(parsed.value),"used ",int_text(parsed.used),"\n")) in noop()

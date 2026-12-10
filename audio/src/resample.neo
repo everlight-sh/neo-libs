@@ -1,0 +1,54 @@
+import "std:errors"
+import "std:math"
+; Sample-rate conversion of mono PCM16 little endian between any two rates
+; from 4,000 to 192,000 Hz (8k, 16k, 24k, 44.1k, 48k and so on). A windowed
+; sinc low-pass (Blackman, 16 zero crossings each side at the lower rate) is
+; evaluated at the exact fractional position of every output sample, so the
+; ratio is exact and nothing drifts. The state carries the unread tail of the
+; input, so a stream may be fed in pieces of any size and gives the same
+; samples as one call. Output lags input by `resampler_delay` input samples;
+; `resample_end` pushes the tail out.
+type Resampler = { from:i64, to:i64, up:i64, down:i64, half:i64, taps:Arr f64 _, pending:Arr i64 _, position:i64 }
+type ResamplerResult = { ok:bool, error:Error, value:Resampler }
+type Resampled = { state:Resampler, pcm:Arr u8 _ }
+private fn resample_f(borrow values:Arr f64 _,i:i64) -> f64 = if i>=0 && i<len(values) then values[i] else 0.0
+private fn resample_i(borrow values:Arr i64 _,i:i64) -> i64 = if i>=0 && i<len(values) then values[i] else 0
+private fn resample_gcd(a:i64,b:i64) -> i64 = loop(a=a,b=b) while b>0 next(b,a%b) yield a
+private fn resample_tap(distance:f64,width:f64,cutoff:f64) -> f64
+  = let u=math_abs(distance) in if u>=width then 0.0 else
+    let x=math_pi()*cutoff*distance in let sinc=if math_abs(x)<0.000000001 then 1.0 else math_sin(x)/x in
+    let w=math_pi()*u/width in cutoff*sinc*(0.42+0.5*math_cos(w)+0.08*math_cos(2.0*w))
+fn resampler(from:i64,to:i64) -> ResamplerResult
+  = let empty=Resampler { from=from,to=to,up=1,down=1,half=1,taps=arr(i in 0..0) 0.0,pending=arr(i in 0..0) 0,position=0 } in
+    if from<4000 || from>192000 || to<4000 || to>192000 then ResamplerResult { ok=false,error=Error { code=22,message="sample rates are 4000 to 192000 Hz",position=0 },value=empty } else
+    let g=resample_gcd(from,to) in check g>=1 in let up=to/g in let down=from/g in
+    if up>2000 then ResamplerResult { ok=false,error=Error { code=22,message="sample rate ratio is too fine",position=up },value=empty } else
+    ; The cut-off is 0.92 of the lower Nyquist frequency, in cycles per input sample.
+    let lower=if to<from then to else from in let cutoff=0.92*f64(lower)/f64(from) in
+    let half=if to<from then (16*from+to-1)/to else 16 in check half>=16 && half<=768 && up>=1 in let width=2*half in let total=up*width in check total>=0 in
+    let raw=arr(k in 0..total) resample_tap(f64(k/width)/f64(up)+f64(half-1-k%width),f64(half),cutoff) in
+    let sums=arr(f in 0..up) loop(j=0,total=0.0) while j<width next(j+1,total+resample_f(raw,f*width+j)) yield total in
+    let taps=arr(k in 0..total) let scale=resample_f(sums,k/width) in if scale==0.0 then 0.0 else resample_f(raw,k)/scale in
+    ResamplerResult { ok=true,error=no_error(),value=Resampler { from=from,to=to,up=up,down=down,half=half,taps=taps,pending=arr(i in 0..(if half>1 then half-1 else 0)) 0,position=(half-1)*up } }
+; Input samples that pass before the output sample of the same instant comes out.
+fn resampler_delay(state:Resampler) -> i64 = state.half
+private fn resample_sample(borrow pcm:Arr u8 n,index:i64) -> i64
+  = let at=index*2 in if at<0 || at+1>=n then 0 else let v=i64(pcm[at])+i64(pcm[at+1])*256 in if v>=32768 then v-65536 else v
+private fn resample_one(borrow buffer:Arr i64 _,borrow taps:Arr f64 _,first:i64,phase:i64,width:i64) -> i64
+  = let total=loop(j=0,total=0.0) while j<width
+      next(j+1,let a=first+j in let b=phase*width+j in total+f64(resample_i(buffer,a))*resample_f(taps,b)) yield total in
+    let rounded=if total>=0.0 then i64(total+0.5) else 0-i64(0.5-total) in if rounded>32767 then 32767 else if rounded<0-32768 then 0-32768 else rounded
+private fn resample_samples(state:Resampler,borrow added:Arr i64 _) -> Resampled
+  = let held=state.pending in let buffer=arr(i in 0..(len(held)+len(added))) if i<len(held) then resample_i(held,i) else resample_i(added,i-len(held)) in
+    let up=state.up in let down=state.down in let half=state.half in check up>=1 && down>=1 && half>=1 && state.position>=0 in
+    let last=(len(buffer)-half)*up-1 in let count=if state.position>last then 0 else (last-state.position)/down+1 in check count>=0 in
+    let values=arr(k in 0..count) let p=state.position+k*down in resample_one(buffer,state.taps,p/up-half+1,p%up,2*half) in
+    let position=state.position+count*down in let used=if position/up-(half-1)>0 then position/up-(half-1) else 0 in
+    let used=if used>len(buffer) then len(buffer) else used in
+    let kept=if len(buffer)>used then len(buffer)-used else 0 in let pending=arr(i in 0..kept) resample_i(buffer,i+used) in
+    Resampled { state=state with { pending=pending,position=position-used*up },
+      pcm=arr(i in 0..(if count>0 then count*2 else 0)) let v=resample_i(values,i/2) in u8(bit_and(if i%2==0 then v else arithmetic_shift_right(v,8),255)) }
+; pcm at the `from` rate in; pcm at the `to` rate out. A trailing odd byte is ignored.
+fn resample(state:Resampler,pcm:Arr u8 n) -> Resampled = resample_samples(state,arr(i in 0..(if n>1 then n/2 else 0)) resample_sample(pcm,i))
+; The samples still inside the filter, as if silence followed.
+fn resample_end(state:Resampler) -> Resampled = resample_samples(state,arr(i in 0..(if state.half>0 then state.half else 0)) 0)

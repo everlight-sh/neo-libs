@@ -1,0 +1,51 @@
+import "pkg:sqlite" as sq
+import "std:strings"
+import "std:numbers"
+import "std:io"
+import "std:fs"
+; sqlite_write IN OUT < script: applies a script to the database file IN ("-" for a new one) and saves OUT.
+; Script lines, fields split by tabs:
+;   create SQL | drop TABLE | insert TABLE VALUE... | put TABLE ROWID VALUE... | delete TABLE ROWID
+;   many TABLE COUNT SIZE (COUNT rows of (null, "row-N" padded to SIZE bytes, N) in one batch)
+;   batch TABLE then "+ VALUE...", "= ROWID VALUE...", "- ROWID" lines up to "end"
+; A value: n, iNUMBER, fNUMBER, tTEXT, xHEX (text given as hex), bHEX (a blob).
+; Prints "ok ROWID" or "error MESSAGE" for each command.
+type Run = { db:sq::SqliteDb,out:Arr u8 _,batch:sq::SqliteBatch,open:bool }
+private fn piece(text:Arr u8 n,by:i64,k:i64) -> Arr u8 _
+  = let start=loop(i=0,seen=0) while i<n && seen<k next(i+1,if str_byte(text,i)==by then seen+1 else seen) yield i in
+    let stop=loop(i=start) while i<n && str_byte(text,i)!=by next(i+1) yield i in str_slice(text,start,stop)
+private fn pieces(text:Arr u8 n,by:i64) -> i64 = loop(i=0,count=1) while i<n next(i+1,if str_byte(text,i)==by then count+1 else count) yield count
+private fn nibble(c:i64) -> i64 = if c>=48 && c<=57 then c-48 else if c>=97 && c<=102 then c-87 else 0
+private fn unhex(text:Arr u8 n) -> Arr u8 _ = arr(i in 0..(n/2)) u8(nibble(str_byte(text,2*i))*16+nibble(str_byte(text,2*i+1)))
+private fn value(word:Arr u8 n) -> sq::SqliteValue
+  = let kind=str_byte(word,0) in let rest=str_slice(word,1,n) in
+    if kind==105 then sq::sqlite_integer(int_parse(rest).value) else if kind==102 then sq::sqlite_real(float_parse(rest).value) else if kind==116 then sq::sqlite_string(rest) else
+    if kind==120 then sq::sqlite_string(unhex(rest)) else if kind==98 then sq::sqlite_blob(unhex(rest)) else sq::sqlite_null()
+private fn values(line:Arr u8 n,from:i64) -> Arr sq::SqliteValue _ = let count=pieces(line,9)-from in arr(i in 0..(if count>0 then count else 0)) value(piece(line,9,from+i))
+private fn padded(i:i64,size:i64) -> Arr u8 _ = let name=concat("row-",int_text(i)) in arr(k in 0..(if size>len(name) then size else len(name))) if k<len(name) then u8(str_byte(name,k)) else u8(97+(i+k)%26)
+private fn said(run:Run,w:sq::SqliteWrite) -> Run
+  = if w.ok then run with { db=w.db,out=concat(run.out,"ok ",int_text(w.rowid),"\n") } else run with { out=concat(run.out,"error ",w.error.message,"\n") }
+private fn step(run:Run,line:Arr u8 n) -> Run
+  = let command=piece(line,9,0) in let table=piece(line,9,1) in
+    if n==0 then run else
+    if run.open then
+      (if str_equal(command,"end") then said(run with { open=false },sq::sqlite_apply(run.db,run.batch)) else
+       if str_equal(command,"+") then run with { batch=sq::sqlite_batch_insert(run.batch,values(line,1)) } else
+       if str_equal(command,"=") then run with { batch=sq::sqlite_batch_put(run.batch,int_parse(table).value,values(line,2)) } else
+       run with { batch=sq::sqlite_batch_delete(run.batch,int_parse(table).value) }) else
+    if str_equal(command,"create") then said(run,sq::sqlite_create_table(run.db,table)) else
+    if str_equal(command,"drop") then said(run,sq::sqlite_drop_table(run.db,table)) else
+    if str_equal(command,"insert") then said(run,sq::sqlite_insert(run.db,table,values(line,2))) else
+    if str_equal(command,"put") then said(run,sq::sqlite_put(run.db,table,int_parse(piece(line,9,2)).value,values(line,3))) else
+    if str_equal(command,"delete") then said(run,sq::sqlite_delete(run.db,table,int_parse(piece(line,9,2)).value)) else
+    if str_equal(command,"batch") then run with { batch=sq::sqlite_batch(run.db,table),open=true } else
+    if str_equal(command,"many") then
+      (let count=int_parse(piece(line,9,2)).value in let size=int_parse(piece(line,9,3)).value in
+       said(run,sq::sqlite_apply(run.db,loop(i=0,b=sq::sqlite_batch(run.db,table)) while i<count
+         next(i+1,sq::sqlite_batch_insert(b,arr(k in 0..3) if k==0 then sq::sqlite_null() else if k==1 then sq::sqlite_string(padded(i,size)) else sq::sqlite_integer(i))) yield b))) else
+    run with { out=concat(run.out,"error unknown command\n") }
+effect(fs,env) fn main() -> unit
+  = let source=cli_arg(1).value in let start=if str_equal(source,"-") then sq::sqlite_new() else sq::sqlite_open(fs_read(source).value) in
+    let script=file_read(0,16777216) in check script.ok in let count=pieces(script.value,10) in
+    let done=loop(i=0,run=Run { db=start,out="",batch=sq::sqlite_batch(start,"sqlite_schema"),open=false }) while i<count next(i+1,step(run,piece(script.value,10,i))) yield run in
+    let saved=fs_write(cli_arg(2).value,sq::sqlite_bytes(done.db)) in let out=print_out(concat(done.out,if saved.ok then "saved\n" else "not saved\n")) in noop()

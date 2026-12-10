@@ -1,0 +1,32 @@
+import "pkg:audio" as audio
+import "std:io"
+import "std:strings"
+; audio_codec MODE < input > output. Modes: g722-encode, g722-decode (each in
+; two pieces, to exercise the carried state).
+effect(fs,env,process) fn main() -> unit
+  = let mode=cli_arg(1).value in let read=file_read(0,16777216) in check read.ok in let input=read.value in
+    if str_equal(mode,"g722-encode") then
+      let half=len(input)/8*4 in
+      let first=audio::g722_encode(audio::g722_encoder(),str_slice(input,0,half)) in let second=audio::g722_encode(first.state,str_slice(input,half,len(input))) in
+      let out=print_out(concat(first.bytes,second.bytes)) in if first.ok && second.ok then noop() else process_exit(1)
+    else if str_equal(mode,"g722-decode") then
+      let half=len(input)/2 in
+      let first=audio::g722_decode(audio::g722_decoder(),str_slice(input,0,half)) in let second=audio::g722_decode(first.state,str_slice(input,half,len(input))) in
+      let out=print_out(concat(first.pcm,second.pcm)) in noop()
+    else if str_equal(mode,"resample") then
+      ; resample FROM TO PIECE: fed PIECE bytes at a time (0: all at once), then ended.
+      let from=int_parse(cli_arg(2).value) in let to=int_parse(cli_arg(3).value) in let piece=int_parse(cli_arg(4).value) in check from.ok && to.ok && piece.ok in
+      let made=audio::resampler(from.value,to.value) in if !made.ok then process_exit(3) else
+      let size=if piece.value<=0 then len(input)+1 else piece.value in check size>=1 in
+      let fed=loop(at=0,state=made.value,out="") while at<len(input)
+        next(at+size,audio::resample(state,str_slice(input,at,if at+size<len(input) then at+size else len(input))).state,
+          concat(out,audio::resample(state,str_slice(input,at,if at+size<len(input) then at+size else len(input))).pcm)) yield audio::Resampled { state=state,pcm=out } in
+      let tail=audio::resample_end(fed.state) in let out=print_out(concat(fed.pcm,tail.pcm)) in noop()
+    else if str_equal(mode,"vad") then
+      ; vad LEVEL FRAMEBYTES: one character per frame, 1 speech, 0 not.
+      let level=int_parse(cli_arg(2).value) in let size=int_parse(cli_arg(3).value) in check level.ok && size.ok && size.value>=2 in
+      let marks=loop(at=0,state=audio::vad(level.value),out="") while at+size.value<=len(input)
+        next(at+size.value,audio::vad_frame(state,str_slice(input,at,at+size.value)).state,
+          concat(out,if audio::vad_frame(state,str_slice(input,at,at+size.value)).speech then "1" else "0")) yield out in
+      let out=print_out(marks) in noop()
+    else process_exit(2)

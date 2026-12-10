@@ -1,0 +1,178 @@
+import "std:strings"
+import "std:errors"
+; Session descriptions (SDP, RFC 8866) for SIP and WebRTC: read, change, write,
+; and the offer/answer steps for audio (RFC 3264). Text in, text out; no I/O.
+; A description is at most 64 KiB and 2,048 lines. Lines this package does not
+; model (b=, k=, r=, z=, e=, p=, u=, i=) are dropped on reading.
+type SdpAttribute = { name:Arr u8 _, value:Arr u8 _ }
+type SdpMedia = { kind:Arr u8 _, port:i64, protocol:Arr u8 _, formats:Arr Arr u8 _ _, connection:Arr u8 _, attributes:Arr SdpAttribute _ }
+type Sdp = { user:Arr u8 _, session:Arr u8 _, version:Arr u8 _, origin:Arr u8 _, name:Arr u8 _, connection:Arr u8 _, attributes:Arr SdpAttribute _, media:Arr SdpMedia _ }
+type SdpResult = { ok:bool, error:Error, value:Sdp }
+type SdpFound = { present:bool, value:Arr u8 _ }
+; One RTP payload format of a media section.
+type SdpCodec = { payload:i64, name:Arr u8 _, rate:i64, channels:i64, parameters:Arr u8 _ }
+; One a=crypto line (SDES, RFC 4568): the key is base64 of master key and salt.
+type SdpCrypto = { tag:i64, suite:Arr u8 _, key:Arr u8 _ }
+private fn sdp_no_attributes() -> Arr SdpAttribute _ = arr(i in 0..0) SdpAttribute { name="",value="" }
+private fn sdp_no_media() -> Arr SdpMedia _ = arr(i in 0..0) SdpMedia { kind="",port=0,protocol="",formats=arr(j in 0..0) "",connection="",attributes=sdp_no_attributes() }
+fn sdp_empty() -> Sdp = Sdp { user="-",session="0",version="0",origin="0.0.0.0",name="-",connection="",attributes=sdp_no_attributes(),media=sdp_no_media() }
+private fn sdp_fail(message:Arr u8 n,position:i64) -> SdpResult = SdpResult { ok=false,error=Error { code=22,message=message,position=position },value=sdp_empty() }
+private fn sdp_byte(borrow text:Arr u8 n,i:i64) -> i64 = if i>=0 && i<n then i64(text[i]) else 0-1
+private fn sdp_line(borrow lines:Arr Arr u8 _ _,i:i64) -> Arr u8 _ = if i>=0 && i<len(lines) then lines[i] else ""
+private fn sdp_a(borrow values:Arr SdpAttribute _,i:i64) -> SdpAttribute = if i>=0 && i<len(values) then values[i] else SdpAttribute { name="",value="" }
+private fn sdp_c(borrow values:Arr SdpCodec _,i:i64) -> SdpCodec = if i>=0 && i<len(values) then values[i] else SdpCodec { payload=0-1,name="",rate=0,channels=1,parameters="" }
+private fn sdp_m(borrow values:Arr SdpMedia _,i:i64) -> SdpMedia = if i>=0 && i<len(values) then values[i] else SdpMedia { kind="",port=0,protocol="",formats=arr(j in 0..0) "",connection="",attributes=sdp_no_attributes() }
+private fn sdp_lower(text:Arr u8 n) -> Arr u8 _ = arr(i in 0..n) if text[i]>='A' && text[i]<='Z' then u8(i64(text[i])+32) else text[i]
+private fn sdp_same(a:Arr u8 n,b:Arr u8 m) -> bool = str_equal(sdp_lower(a),sdp_lower(b))
+; The lines of a text, without their CR LF or LF; empty lines are kept out.
+private fn sdp_lines(text:Arr u8 n) -> Arr Arr u8 _ _
+  = let count=loop(i=0,count=0) while i<n next(i+1,if sdp_byte(text,i)==10 || i==n-1 then count+1 else count) yield count in
+    let count=if count>0 then count else 0 in
+    let starts=loop(i=0,k=0,from=0,at=arr(j in 0..count) 0) while i<n
+      next(i+1,if sdp_byte(text,i)==10 then k+1 else k,if sdp_byte(text,i)==10 then i+1 else from,
+        if (sdp_byte(text,i)==10 || i==n-1) && k>=0 && k<len(at) then set(at,k,from) else at) yield at in
+    arr(k in 0..(if count>0 then count else 0)) check k<len(starts) in let from=starts[k] in
+      let stop=loop(i=from) while i<n && sdp_byte(text,i)!=10 next(i+1) yield i in
+      let stop=if stop>from && sdp_byte(text,stop-1)==13 then stop-1 else stop in str_slice(text,from,stop)
+; The index of the first c in text at or after from, or the length.
+private fn sdp_find(borrow text:Arr u8 n,c:i64,from:i64) -> i64 = loop(i=(if from<0 then 0 else from)) while i<n && sdp_byte(text,i)!=c next(i+1) yield i
+; Field k (from 0) of a text split at c. The last wanted field can take the rest with rest=true.
+private fn sdp_field(text:Arr u8 n,c:i64,k:i64,rest:bool) -> Arr u8 _
+  = let from=loop(i=0,start=0) while i<k && start<=n next(i+1,sdp_find(text,c,start)+1) yield start in
+    if from>n then "" else str_slice(text,from,if rest then n else sdp_find(text,c,from))
+private fn sdp_fields(text:Arr u8 n,c:i64) -> i64 = if n==0 then 0 else loop(i=0,count=1) while i<n next(i+1,if sdp_byte(text,i)==c then count+1 else count) yield count
+private fn sdp_is(line:Arr u8 n,letter:u8) -> bool = n>=2 && line[0]==letter && line[1]=='='
+private fn sdp_body(line:Arr u8 n) -> Arr u8 _ = if n<2 then "" else str_slice(line,2,n)
+private fn sdp_attribute_of(line:Arr u8 n) -> SdpAttribute
+  = let body=sdp_body(line) in let colon=sdp_find(body,58,0) in
+    if colon>=len(body) then SdpAttribute { name=body,value="" } else SdpAttribute { name=str_slice(body,0,colon),value=str_slice(body,colon+1,len(body)) }
+; The index of the k-th line (from 0) in [from, to) that starts with letter=, or to.
+private fn sdp_nth(borrow lines:Arr Arr u8 _ _,from:i64,to:i64,letter:u8,k:i64) -> i64
+  = loop(i=from,seen=0,found=false) while !found && i<to
+      next(if sdp_is(sdp_line(lines,i),letter) && seen==k then i else i+1,if sdp_is(sdp_line(lines,i),letter) then seen+1 else seen,sdp_is(sdp_line(lines,i),letter) && seen==k) yield i
+private fn sdp_count(borrow lines:Arr Arr u8 _ _,from:i64,to:i64,letter:u8) -> i64
+  = loop(i=from,seen=0) while i<to next(i+1,if sdp_is(sdp_line(lines,i),letter) then seen+1 else seen) yield seen
+private fn sdp_attributes_in(borrow lines:Arr Arr u8 _ _,from:i64,to:i64) -> Arr SdpAttribute _
+  = let count=sdp_count(lines,from,to,'a') in arr(k in 0..(if count>0 then count else 0)) sdp_attribute_of(sdp_line(lines,sdp_nth(lines,from,to,'a',k)))
+; The address of a c= line ("IN IP4 192.0.2.1" gives 192.0.2.1), or "".
+private fn sdp_connection_in(borrow lines:Arr Arr u8 _ _,from:i64,to:i64) -> Arr u8 _
+  = let at=sdp_nth(lines,from,to,'c',0) in if at>=to then "" else sdp_field(sdp_body(sdp_line(lines,at)),32,2,false)
+private fn sdp_media_at(borrow lines:Arr Arr u8 _ _,from:i64,to:i64) -> SdpMedia
+  = let head=sdp_body(sdp_line(lines,from)) in let port=int_parse(sdp_field(sdp_field(head,32,1,false),47,0,false)) in
+    let formats=sdp_fields(head,32)-3 in
+    SdpMedia { kind=sdp_field(head,32,0,false),port=if port.ok then port.value else 0-1,protocol=sdp_field(head,32,2,false),
+      formats=arr(k in 0..(if formats>0 then formats else 0)) sdp_field(head,32,3+k,false),connection=sdp_connection_in(lines,from+1,to),attributes=sdp_attributes_in(lines,from+1,to) }
+fn sdp_parse(text:Arr u8 n) -> SdpResult
+  = if n>65536 then sdp_fail("session description is over 64 KiB",n) else
+    let lines=sdp_lines(text) in let total=len(lines) in
+    if total>2048 then sdp_fail("session description has over 2048 lines",total) else
+    if total==0 || !str_equal(sdp_line(lines,0),"v=0") then sdp_fail("session description must start with v=0",0) else
+    let malformed=loop(i=0,bad=0-1) while bad<0 && i<total next(i+1,let line=sdp_line(lines,i) in if len(line)<2 || sdp_byte(line,1)!=61 then i else bad) yield bad in
+    if malformed>=0 then sdp_fail("line is not type=value",malformed) else
+    let first=sdp_nth(lines,0,total,'m',0) in let origin_at=sdp_nth(lines,0,first,'o',0) in
+    if origin_at>=first then sdp_fail("session description has no o= line",0) else
+    let origin=sdp_body(sdp_line(lines,origin_at)) in
+    if sdp_fields(origin,32)!=6 then sdp_fail("o= line needs six fields",origin_at) else
+    let name_at=sdp_nth(lines,0,first,'s',0) in let count=sdp_count(lines,first,total,'m') in
+    let media=arr(k in 0..(if count>0 then count else 0)) let from=sdp_nth(lines,first,total,'m',k) in sdp_media_at(lines,from,sdp_nth(lines,from+1,total,'m',0)) in
+    let bad=loop(i=0,bad=0-1) while bad<0 && i<len(media) next(i+1,check i>=0 in if sdp_m(media,i).port<0 || sdp_m(media,i).port>65535 || len(sdp_m(media,i).kind)==0 || len(sdp_m(media,i).protocol)==0 then i else bad) yield bad in
+    if bad>=0 then sdp_fail("m= line needs a kind, a port and a protocol",bad) else
+    SdpResult { ok=true,error=no_error(),value=Sdp { user=sdp_field(origin,32,0,false),session=sdp_field(origin,32,1,false),version=sdp_field(origin,32,2,false),origin=sdp_field(origin,32,5,false),
+      name=if name_at<first then sdp_body(sdp_line(lines,name_at)) else "-",connection=sdp_connection_in(lines,0,first),attributes=sdp_attributes_in(lines,0,first),media=media } }
+private fn sdp_family(address:Arr u8 n) -> Arr u8 _ = if sdp_find(address,58,0)<n then "IP6" else "IP4"
+private fn sdp_attribute_text(borrow attributes:Arr SdpAttribute _) -> Arr u8 _
+  = loop(i=0,out="") while i<len(attributes) next(i+1,check i>=0 in let a=sdp_a(attributes,i) in concat(out,"a=",a.name,if len(a.value)>0 then ":" else "",a.value,"\r\n")) yield out
+private fn sdp_media_text(m:SdpMedia) -> Arr u8 _
+  = let formats=m.formats in let list=loop(i=0,out="") while i<len(formats) next(i+1,check i>=0 in concat(out," ",sdp_line(formats,i))) yield out in
+    concat("m=",m.kind," ",int_text(m.port)," ",m.protocol,list,"\r\n",
+      if len(m.connection)>0 then concat("c=IN ",sdp_family(m.connection)," ",m.connection,"\r\n") else "",sdp_attribute_text(m.attributes))
+; The description as text with CR LF line ends, in the order the RFC requires.
+fn sdp_text(sdp:Sdp) -> Arr u8 _
+  = let media=sdp.media in
+    concat("v=0\r\no=",sdp.user," ",sdp.session," ",sdp.version," IN ",sdp_family(sdp.origin)," ",sdp.origin,"\r\ns=",sdp.name,"\r\n",
+      if len(sdp.connection)>0 then concat("c=IN ",sdp_family(sdp.connection)," ",sdp.connection,"\r\n") else "","t=0 0\r\n",sdp_attribute_text(sdp.attributes),
+      loop(i=0,out="") while i<len(media) next(i+1,check i>=0 in concat(out,sdp_media_text(sdp_m(media,i)))) yield out)
+; The first attribute of that name (case ignored).
+fn sdp_attribute(borrow attributes:Arr SdpAttribute _,name:Arr u8 n) -> SdpFound
+  = loop(i=0,found=SdpFound { present=false,value="" }) while !found.present && i<len(attributes)
+      next(i+1,check i>=0 in if sdp_same(sdp_a(attributes,i).name,name) then SdpFound { present=true,value=sdp_a(attributes,i).value } else found) yield found
+; Every value of the attributes of that name, in order.
+fn sdp_attribute_values(borrow attributes:Arr SdpAttribute _,name:Arr u8 n) -> Arr Arr u8 _ _
+  = let count=loop(i=0,count=0) while i<len(attributes) next(i+1,check i>=0 in if sdp_same(sdp_a(attributes,i).name,name) then count+1 else count) yield count in
+    arr(k in 0..(if count>0 then count else 0)) loop(i=0,seen=0,value="") while seen<=k && i<len(attributes)
+      next(i+1,check i>=0 in if sdp_same(sdp_a(attributes,i).name,name) then seen+1 else seen,check i>=0 in if sdp_same(sdp_a(attributes,i).name,name) && seen==k then sdp_a(attributes,i).value else value) yield value
+fn sdp_with_attribute(attributes:Arr SdpAttribute n,name:Arr u8 a,value:Arr u8 b) -> Arr SdpAttribute _
+  = arr(i in 0..(n+1)) if i<n then sdp_a(attributes,i) else SdpAttribute { name=name,value=value }
+fn sdp_without_attribute(attributes:Arr SdpAttribute n,name:Arr u8 a) -> Arr SdpAttribute _
+  = let kept=loop(i=0,count=0) while i<n next(i+1,if sdp_same(sdp_a(attributes,i).name,name) then count else count+1) yield count in
+    arr(k in 0..(if kept>0 then kept else 0)) loop(i=0,seen=0,value=SdpAttribute { name="",value="" }) while seen<=k && i<n
+      next(i+1,if sdp_same(sdp_a(attributes,i).name,name) then seen else seen+1,if !sdp_same(sdp_a(attributes,i).name,name) && seen==k then sdp_a(attributes,i) else value) yield value
+; Where the media is sent: its own c= address, else the session's.
+fn sdp_media_address(sdp:Sdp,media:SdpMedia) -> Arr u8 _ = if len(media.connection)>0 then media.connection else sdp.connection
+; sendrecv, sendonly, recvonly or inactive: the media's own, else the session's, else sendrecv.
+fn sdp_direction(sdp:Sdp,media:SdpMedia) -> Arr u8 _
+  = let own=loop(i=0,found="") while len(found)==0 && i<4 next(i+1,let name=if i==0 then "sendrecv" else if i==1 then "sendonly" else if i==2 then "recvonly" else "inactive" in
+      if sdp_attribute(media.attributes,name).present then name else if !sdp_attribute(media.attributes,"sendrecv").present && !sdp_attribute(media.attributes,"sendonly").present && !sdp_attribute(media.attributes,"recvonly").present && !sdp_attribute(media.attributes,"inactive").present && sdp_attribute(sdp.attributes,name).present then name else found) yield found in
+    if len(own)>0 then own else "sendrecv"
+; The direction to answer with: what the other side sends we receive.
+fn sdp_direction_reverse(direction:Arr u8 n) -> Arr u8 _ = if str_equal(direction,"sendonly") then "recvonly" else if str_equal(direction,"recvonly") then "sendonly" else direction
+private fn sdp_static(payload:i64) -> SdpCodec
+  = if payload==0 then SdpCodec { payload=0,name="PCMU",rate=8000,channels=1,parameters="" } else if payload==8 then SdpCodec { payload=8,name="PCMA",rate=8000,channels=1,parameters="" }
+    else if payload==9 then SdpCodec { payload=9,name="G722",rate=8000,channels=1,parameters="" } else if payload==18 then SdpCodec { payload=18,name="G729",rate=8000,channels=1,parameters="" }
+    else if payload==3 then SdpCodec { payload=3,name="GSM",rate=8000,channels=1,parameters="" } else SdpCodec { payload=payload,name="",rate=0,channels=1,parameters="" }
+; The value of the first "name:PAYLOAD rest" attribute for that payload ("rest"), or "".
+private fn sdp_for_payload(borrow attributes:Arr SdpAttribute _,name:Arr u8 n,payload:Arr u8 m) -> Arr u8 _
+  = loop(i=0,found="",done=false) while !done && i<len(attributes)
+      next(i+1,check i>=0 in let a=sdp_a(attributes,i) in if sdp_same(a.name,name) && str_equal(sdp_field(a.value,32,0,false),payload) then sdp_field(a.value,32,1,true) else found,
+        check i>=0 in sdp_same(sdp_a(attributes,i).name,name) && str_equal(sdp_field(sdp_a(attributes,i).value,32,0,false),payload)) yield found
+; The payload formats of a media section in the sender's order of preference:
+; rtpmap where given, the static table (0 PCMU, 3 GSM, 8 PCMA, 9 G722, 18 G729) otherwise.
+fn sdp_codecs(media:SdpMedia) -> Arr SdpCodec _
+  = let formats=media.formats in
+    arr(i in 0..len(formats)) let text=sdp_line(formats,i) in let payload=int_parse(text) in let number=if payload.ok then payload.value else 0-1 in
+      let map=sdp_for_payload(media.attributes,"rtpmap",text) in let parameters=sdp_for_payload(media.attributes,"fmtp",text) in
+      if len(map)==0 then sdp_static(number) with { parameters=parameters } else
+      let rate=int_parse(sdp_field(map,47,1,false)) in let channels=int_parse(sdp_field(map,47,2,false)) in
+      SdpCodec { payload=number,name=sdp_field(map,47,0,false),rate=if rate.ok then rate.value else 0,channels=if channels.ok then channels.value else 1,parameters=parameters }
+fn sdp_cryptos(media:SdpMedia) -> Arr SdpCrypto _
+  = let values=sdp_attribute_values(media.attributes,"crypto") in
+    arr(i in 0..len(values)) let value=sdp_line(values,i) in let tag=int_parse(sdp_field(value,32,0,false)) in let key=sdp_field(sdp_field(value,32,2,false),124,0,false) in
+      SdpCrypto { tag=if tag.ok then tag.value else 0-1,suite=sdp_field(value,32,1,false),key=if str_starts(key,"inline:") then str_slice(key,7,len(key)) else "" }
+private fn sdp_codec_attributes(borrow codecs:Arr SdpCodec _) -> Arr SdpAttribute _
+  = let extra=loop(i=0,count=0) while i<len(codecs) next(i+1,check i>=0 in if len(sdp_c(codecs,i).parameters)>0 then count+1 else count) yield count in
+    arr(k in 0..(if extra>0 then len(codecs)+extra else len(codecs))) if k<len(codecs) then
+        (let c=sdp_c(codecs,k) in SdpAttribute { name="rtpmap",value=concat(int_text(c.payload)," ",c.name,"/",int_text(c.rate),if c.channels>1 then concat("/",int_text(c.channels)) else "") })
+      else loop(i=0,seen=0,value=SdpAttribute { name="",value="" }) while seen<=k-len(codecs) && i<len(codecs)
+        next(i+1,check i>=0 in if len(sdp_c(codecs,i).parameters)>0 then seen+1 else seen,
+          check i>=0 in if len(sdp_c(codecs,i).parameters)>0 && seen==k-len(codecs) then SdpAttribute { name="fmtp",value=concat(int_text(sdp_c(codecs,i).payload)," ",sdp_c(codecs,i).parameters) } else value) yield value
+; One audio section over RTP/AVP with those codecs, in order, and a direction.
+fn sdp_audio(port:i64,codecs:Arr SdpCodec n,direction:Arr u8 d,ptime:i64) -> SdpMedia
+  = let base=sdp_codec_attributes(codecs) in let with_time=if ptime>0 then sdp_with_attribute(base,"ptime",int_text(ptime)) else base in
+    SdpMedia { kind="audio",port=port,protocol="RTP/AVP",formats=arr(i in 0..n) int_text(sdp_c(codecs,i).payload),connection="",attributes=sdp_with_attribute(with_time,direction,"") }
+; A description with one audio section, for an offer. session and version are decimal numbers as text.
+fn sdp_audio_offer(address:Arr u8 a,port:i64,session:Arr u8 s,version:Arr u8 v,codecs:Arr SdpCodec n,direction:Arr u8 d,ptime:i64) -> Sdp
+  = Sdp { user="-",session=session,version=version,origin=address,name="-",connection=address,attributes=sdp_no_attributes(),media=arr(i in 0..1) sdp_audio(port,codecs,direction,ptime) }
+fn sdp_codec(payload:i64,name:Arr u8 n,rate:i64) -> SdpCodec = SdpCodec { payload=payload,name=name,rate=rate,channels=1,parameters="" }
+; RFC 4733 telephone events 0-16 (DTMF) at a clock rate.
+fn sdp_telephone_event(payload:i64,rate:i64) -> SdpCodec = SdpCodec { payload=payload,name="telephone-event",rate=rate,channels=1,parameters="0-16" }
+private fn sdp_supported(borrow supported:Arr SdpCodec _,offered:SdpCodec) -> bool
+  = loop(i=0,found=false) while !found && i<len(supported) next(i+1,check i>=0 in sdp_same(sdp_c(supported,i).name,offered.name) && sdp_c(supported,i).rate==offered.rate && sdp_c(supported,i).channels==offered.channels) yield found
+; The answer to an offer (RFC 3264): for the first audio section, the offered
+; codecs that are also supported, in the offerer's order and with the
+; offerer's payload numbers; every other section is refused with port 0. The
+; direction is the reverse of the offer's. No common audio codec is an error
+; (answer 488 in SIP).
+fn sdp_answer(offer:Sdp,address:Arr u8 a,port:i64,session:Arr u8 s,version:Arr u8 v,supported:Arr SdpCodec n,ptime:i64) -> SdpResult
+  = let sections=offer.media in
+    let audio=loop(i=0,found=0-1) while found<0 && i<len(sections) next(i+1,check i>=0 in if str_equal(sdp_m(sections,i).kind,"audio") && sdp_m(sections,i).port>0 then i else found) yield found in
+    if audio<0 then sdp_fail("offer has no audio",0) else check audio<len(sections) in
+    let offered=sdp_codecs(sdp_m(sections,audio)) in
+    let count=loop(i=0,count=0) while i<len(offered) next(i+1,check i>=0 in if sdp_supported(supported,sdp_c(offered,i)) then count+1 else count) yield count in
+    let common=arr(k in 0..(if count>0 then count else 0)) loop(i=0,seen=0,value=sdp_static(0-1)) while seen<=k && i<len(offered)
+      next(i+1,check i>=0 in if sdp_supported(supported,sdp_c(offered,i)) then seen+1 else seen,check i>=0 in if sdp_supported(supported,sdp_c(offered,i)) && seen==k then sdp_c(offered,i) else value) yield value in
+    let real=loop(i=0,real=0) while i<len(common) next(i+1,check i>=0 in if sdp_same(sdp_c(common,i).name,"telephone-event") then real else real+1) yield real in
+    if real==0 then sdp_fail("no common audio codec",audio) else
+    let direction=sdp_direction_reverse(sdp_direction(offer,sdp_m(sections,audio))) in
+    SdpResult { ok=true,error=no_error(),value=Sdp { user="-",session=session,version=version,origin=address,name="-",connection=address,attributes=sdp_no_attributes(),
+      media=arr(i in 0..len(sections)) if i==audio then sdp_audio(port,common,direction,ptime) with { protocol=sdp_m(sections,i).protocol }
+        else SdpMedia { kind=sdp_m(sections,i).kind,port=0,protocol=sdp_m(sections,i).protocol,formats=sdp_m(sections,i).formats,connection="",attributes=sdp_no_attributes() } } }

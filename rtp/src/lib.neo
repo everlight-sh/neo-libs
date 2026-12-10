@@ -60,3 +60,19 @@ fn rtp_order_push(move state:RTPOrder,packet:RTPPacket,now:i64) -> RTPRelease
     let pending=vec_push(s.pending,packet) in rtp_order_tick(s with { pending=pending },now,vec_len(pending)>=8)
 fn rtp_order_lost(state:RTPOrder) -> i64 = state.lost
 fn rtp_order_late(state:RTPOrder) -> i64 = state.late
+; DTMF as RTP events (RFC 4733): the telephone-event payload. Events 0-9 are the
+; digits, 10 '*', 11 '#', 12-15 A-D, 16 flash. One key press is a run of packets
+; with the same timestamp and a growing duration (in timestamp units); the last
+; has end set and is sent three times.
+type RTPDtmf = { ok:bool,event:i64,end:bool,volume:i64,duration:i64 }
+fn rtp_dtmf_parse(payload:Arr u8 n) -> RTPDtmf
+  = if n<4 then RTPDtmf { ok=false,event=0,end=false,volume=0,duration=0 } else
+    RTPDtmf { ok=true,event=str_byte(payload,0),end=bit_and(str_byte(payload,1),128)!=0,volume=bit_and(str_byte(payload,1),63),duration=rtp_u16(payload,2) }
+fn rtp_dtmf_payload(event:i64,end:bool,volume:i64,duration:i64) -> Arr u8 _
+  = let d=if duration<0 then 0 else if duration>65535 then 65535 else duration in
+    arr(i in 0..4) u8(bit_and(if i==0 then event else if i==1 then bit_or(if end then 128 else 0,bit_and(volume,63)) else if i==2 then d/256 else d%256,255))
+; The event for a key ("5", "*", "#", "A"), or -1.
+fn rtp_dtmf_event(key:Arr u8 n) -> i64
+  = let c=str_byte(key,0) in if n!=1 then 0-1 else if c>=48 && c<=57 then c-48 else if c==42 then 10 else if c==35 then 11 else if c>=65 && c<=68 then c-53 else if c>=97 && c<=100 then c-85 else 0-1
+fn rtp_dtmf_key(event:i64) -> Arr u8 _
+  = let keys="0123456789*#ABCD" in if event<0 || event>15 then "" else str_slice(keys,event,event+1)

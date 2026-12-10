@@ -1,0 +1,27 @@
+; Voice activity detection on mono PCM16 little endian frames of 10 to 30 ms.
+; A frame is speech when its energy stands above a tracked noise floor by the
+; margin of the chosen level and it is not a steady hiss (too many zero
+; crossings); a run of speech is held for seven frames after it ends so the
+; tails of words are kept. This is an energy detector: it is not the Gaussian
+; mixture detector of WebRTC and does not give the same decisions.
+; level: 0 keeps the most audio (6 dB above the floor) .. 3 keeps the least (15 dB).
+type Vad = { level:i64, floor:i64, hold:i64, speech:bool, frames:i64 }
+type VadFrame = { state:Vad, speech:bool, energy:i64, floor:i64 }
+fn vad(level:i64) -> Vad = Vad { level=if level<0 then 0 else if level>3 then 3 else level,floor=0,hold=0,speech=false,frames=0 }
+private fn vad_sample(borrow pcm:Arr u8 n,index:i64) -> i64
+  = let at=index*2 in if at<0 || at+1>=n then 0 else let v=i64(pcm[at])+i64(pcm[at+1])*256 in if v>=32768 then v-65536 else v
+; frame: one frame of samples. energy and floor are mean squares of the samples.
+fn vad_frame(state:Vad,frame:Arr u8 n) -> VadFrame
+  = let count=n/2 in if count<=0 then VadFrame { state=state,speech=state.speech,energy=0,floor=state.floor } else
+    let mean=loop(i=0,total=0) while i<count next(i+1,total+vad_sample(frame,i)) yield total/count in
+    let energy=loop(i=0,total=0) while i<count next(i+1,let v=vad_sample(frame,i)-mean in total+v*v) yield total/count in
+    let crossings=loop(i=1,total=0) while i<count next(i+1,if (vad_sample(frame,i)-mean<0)!=(vad_sample(frame,i-1)-mean<0) then total+1 else total) yield total in
+    ; The floor falls to a quieter frame at once and rises by 1/32 per frame, so it follows room noise but not speech.
+    let floor=if state.frames==0 || energy<state.floor then energy else state.floor+(state.floor/32)+1 in
+    let floor=if floor>energy && state.frames>0 && energy>=state.floor then energy else floor in
+    let margin=if state.level==0 then 4 else if state.level==1 then 8 else if state.level==2 then 16 else 32 in
+    let loud=energy>floor*margin && energy>10000 in
+    ; A crossing for every three samples or more is hiss, not voice (white noise crosses every other sample).
+    let voiced=loud && crossings*3<count in
+    let hold=if voiced then 8 else if state.hold>0 then state.hold-1 else 0 in let speech=voiced || hold>0 in
+    VadFrame { state=Vad { level=state.level,floor=floor,hold=hold,speech=speech,frames=state.frames+1 },speech=speech,energy=energy,floor=floor }

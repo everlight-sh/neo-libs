@@ -1,0 +1,78 @@
+import "std:strings"
+import "message.neo"
+; SIP transactions (RFC 3261 17, RFC 6026) as values: each event (a message
+; from the wire, a response from the application, the clock) gives the next
+; state and what to send. Nothing here reads a clock or a socket; times are
+; milliseconds on any monotonic clock the caller keeps.
+; kind: 0 client INVITE, 1 client other, 2 server INVITE, 3 server other.
+; state: 0 calling or trying, 1 proceeding, 2 completed, 3 confirmed, 4 ended, 5 accepted.
+type SipTransaction = { kind:i64, state:i64, reliable:bool, key:Arr u8 _, request:SipMessage, wire:Arr u8 _, interval:i64, resend:i64, limit:i64, finish:i64 }
+; send: bytes to put on the wire now ("" for none). deliver: hand the message that came in to the application. timeout: the other side never answered.
+type SipStep = { transaction:SipTransaction, send:Arr u8 _, deliver:bool, timeout:bool }
+fn sip_t1() -> i64 = 500
+fn sip_t2() -> i64 = 4000
+fn sip_t4() -> i64 = 5000
+; What a message's transaction is known by: the top Via's branch and sent-by, and the method (ACK belongs with its INVITE).
+fn sip_transaction_key(message:SipMessage) -> Arr u8 _
+  = let via=sip_via(sip_text_at(sip_headers(message,"Via"),0)) in let method=if message.request then message.method else sip_cseq(message).method in
+    concat(sip_parameter(via.parameters,"branch").value,"|",sip_lower(via.host),":",int_text(via.port),"|",if str_equal(method,"ACK") then "INVITE" else method)
+private fn sip_step(t:SipTransaction,send:Arr u8 n,deliver:bool) -> SipStep = SipStep { transaction=t,send=send,deliver=deliver,timeout=false }
+private fn sip_copy(request:SipMessage,name:Arr u8 n,into:SipMessage) -> SipMessage
+  = let values=sip_headers(request,name) in loop(i=0,m=into) while i<len(values) next(i+1,sip_with_header(m,name,sip_text_at(values,i))) yield m
+; The ACK for a final response that is not a 2xx: same branch and Request-URI as the INVITE, To from the response.
+fn sip_ack(request:SipMessage,response:SipMessage) -> SipMessage
+  = let ack=sip_request("ACK",request.uri,sip_text_at(sip_headers(request,"Via"),0),sip_header(request,"From").value,sip_header(response,"To").value,sip_header(request,"Call-ID").value,sip_cseq(request).number) in
+    sip_copy(request,"Route",ack)
+; The CANCEL for a request that has had a provisional response: same branch, Request-URI, From, To, Call-ID and CSeq number.
+fn sip_cancel(request:SipMessage) -> SipMessage
+  = let cancel=sip_request("CANCEL",request.uri,sip_text_at(sip_headers(request,"Via"),0),sip_header(request,"From").value,sip_header(request,"To").value,sip_header(request,"Call-ID").value,sip_cseq(request).number) in
+    sip_copy(request,"Route",cancel)
+; reliable: the transport delivers or fails (TCP, TLS), so nothing is retransmitted.
+fn sip_client_start(request:SipMessage,reliable:bool,now:i64) -> SipStep
+  = let wire=sip_text(request) in
+    sip_step(SipTransaction { kind=if str_equal(request.method,"INVITE") then 0 else 1,state=0,reliable=reliable,key=sip_transaction_key(request),request=request,wire=wire,
+      interval=sip_t1(),resend=if reliable then 0-1 else now+sip_t1(),limit=now+64*sip_t1(),finish=0-1 },wire,false)
+fn sip_client_receive(t:SipTransaction,response:SipMessage,now:i64) -> SipStep
+  = let status=response.status in
+    if t.state==4 || status<100 || status>699 then sip_step(t,"",false) else
+    if t.kind==0 then
+      (if status<200 then (if t.state>1 then sip_step(t,"",false) else sip_step(t with { state=1,resend=0-1,limit=0-1 },"",true))
+       else if status<300 then (if t.state>1 then sip_step(t,"",false) else sip_step(t with { state=4,resend=0-1,limit=0-1 },"",true))
+       else let ack=sip_text(sip_ack(t.request,response)) in
+        if t.state==2 then sip_step(t,ack,false) else sip_step(t with { state=if t.reliable then 4 else 2,resend=0-1,limit=0-1,finish=now+64*sip_t1() },ack,true))
+    else
+      (if t.state==2 then sip_step(t,"",false)
+       else if status<200 then sip_step(t with { state=1,interval=sip_t2(),resend=if t.reliable then 0-1 else (if t.state==0 then now+sip_t2() else t.resend) },"",true)
+       else sip_step(t with { state=if t.reliable then 4 else 2,resend=0-1,limit=0-1,finish=now+sip_t4() },"",true))
+fn sip_server_start(request:SipMessage,reliable:bool,now:i64) -> SipStep
+  = let invite=str_equal(request.method,"INVITE") in
+    sip_step(SipTransaction { kind=if invite then 2 else 3,state=if invite then 1 else 0,reliable=reliable,key=sip_transaction_key(request),request=request,wire="",interval=sip_t1(),resend=0-1,limit=0-1,finish=0-1 },"",true)
+; The application's response goes out through its transaction.
+fn sip_server_respond(t:SipTransaction,response:SipMessage,now:i64) -> SipStep
+  = let status=response.status in let wire=sip_text(response) in
+    if t.state>=2 then sip_step(t,"",false) else
+    if status<200 then sip_step(t with { state=1,wire=wire },wire,false) else
+    if t.kind==3 then sip_step(t with { state=if t.reliable then 4 else 2,wire=wire,finish=now+64*sip_t1() },wire,false) else
+    ; A 2xx to INVITE: the application repeats it until the ACK comes; this transaction only absorbs repeated INVITEs.
+    if status<300 then sip_step(t with { state=5,wire="",finish=now+64*sip_t1() },wire,false) else
+    sip_step(t with { state=2,wire=wire,interval=sip_t1(),resend=if t.reliable then 0-1 else now+sip_t1(),limit=now+64*sip_t1() },wire,false)
+; A request that matched this server transaction: a repeat, or the ACK.
+fn sip_server_receive(t:SipTransaction,request:SipMessage,now:i64) -> SipStep
+  = if str_equal(request.method,"ACK") then
+      (if t.kind==2 && t.state==2 then sip_step(t with { state=if t.reliable then 4 else 3,resend=0-1,limit=0-1,finish=now+sip_t4() },"",false)
+       else if t.kind==2 && t.state==5 then sip_step(t,"",true) else sip_step(t,"",false))
+    else if t.state==1 || t.state==2 then sip_step(t,t.wire,false) else sip_step(t,"",false)
+; The clock moved: repeat, give up, or finish.
+fn sip_tick(t:SipTransaction,now:i64) -> SipStep
+  = if t.state==4 then sip_step(t,"",false) else
+    if t.limit>=0 && now>=t.limit then SipStep { transaction=t with { state=4,resend=0-1,limit=0-1 },send="",deliver=false,timeout=true } else
+    if t.finish>=0 && now>=t.finish && (t.state==2 && (t.kind==0 || t.kind==1 || t.kind==3) || t.state==3 || t.state==5) then sip_step(t with { state=4,resend=0-1 },"",false) else
+    if t.resend>=0 && now>=t.resend then
+      (let wait=if t.kind==0 then t.interval*2 else if t.interval*2>sip_t2() then sip_t2() else t.interval*2 in sip_step(t with { interval=wait,resend=now+wait },t.wire,false))
+    else sip_step(t,"",false)
+; When sip_tick has something to do next, or -1 for never.
+fn sip_wake(t:SipTransaction) -> i64
+  = if t.state==4 then 0-1 else
+    let a=t.resend in let b=t.limit in let c=if t.state==2 || t.state==3 || t.state==5 then t.finish else 0-1 in
+    let first=if a>=0 && (b<0 || a<=b) then a else b in if c>=0 && (first<0 || c<first) then c else first
+fn sip_ended(t:SipTransaction) -> bool = t.state==4

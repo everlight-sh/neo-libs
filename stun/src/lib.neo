@@ -48,3 +48,46 @@ fn stun_xor_address(message:STUNMessage) -> STUNAddress
     let cookie="\x21\x12\xa4\x42" in
     STUNAddress { ok=true,port=bit_xor(stun_u16(a.value,2),8466),host=concat(
       int_text(bit_xor(str_byte(a.value,4),str_byte(cookie,0))),".",int_text(bit_xor(str_byte(a.value,5),str_byte(cookie,1))),".",int_text(bit_xor(str_byte(a.value,6),str_byte(cookie,2))),".",int_text(bit_xor(str_byte(a.value,7),str_byte(cookie,3)))) }
+; General messages (RFC 8489), for ICE and TURN beside the binding request above.
+; class: 0 request, 1 indication, 2 success response, 3 error response.
+fn stun_kind(method:i64,class:i64) -> i64
+  = bit_or(bit_or(bit_and(method,15),shift_left(bit_and(method,112),1)),bit_or(shift_left(bit_and(method,3968),2),bit_or(shift_left(bit_and(class,1),4),shift_left(bit_and(class,2),7))))
+fn stun_class(kind:i64) -> i64 = bit_or(bit_and(shift_right(kind,4),1),bit_and(shift_right(kind,7),2))
+fn stun_method(kind:i64) -> i64 = bit_or(bit_and(kind,15),bit_or(bit_and(shift_right(kind,1),112),bit_and(shift_right(kind,2),3968)))
+; The first attribute of that kind; offset is -1 when there is none.
+fn stun_value(message:STUNMessage,kind:i64) -> STUNAttribute = stun_attribute(message,kind)
+fn stun_has(message:STUNMessage,kind:i64) -> bool = stun_attribute(message,kind).offset>=0
+; One attribute, padded to four bytes. Attributes are joined with concat.
+fn stun_attribute_bytes(kind:i64,value:Arr u8 n) -> Arr u8 _ = stun_attr(kind,value)
+fn stun_number(value:i64,width:i64) -> Arr u8 _ = stun_word(value,if width<1 then 1 else if width>4 then 4 else width)
+fn stun_message(kind:i64,transaction:Arr u8 t,attributes:Arr u8 n) -> Arr u8 _ = concat(stun_header(kind,n,transaction),attributes)
+private fn stun_relength(wire:Arr u8 n,extra:i64) -> Arr u8 _ = concat(str_slice(wire,0,2),stun_word(n-20+extra,2),str_slice(wire,4,n))
+; Appends MESSAGE-INTEGRITY (HMAC-SHA1). key: the password for short-term credentials, stun_long_term_key's result for long-term ones.
+fn stun_with_integrity(wire:Arr u8 n,key:Arr u8 k) -> Arr u8 _
+  = if n<20 then wire else let sized=stun_relength(wire,24) in concat(sized,stun_attr(8,hmac_sha1(key,sized)))
+; Appends FINGERPRINT; it must be the last attribute.
+fn stun_with_fingerprint(wire:Arr u8 n) -> Arr u8 _
+  = if n<20 then wire else let sized=stun_relength(wire,8) in concat(sized,stun_attr(32808,stun_word(bit_xor(stun_crc32(sized),1398035790),4)))
+; Whether the message carries a MESSAGE-INTEGRITY made with that key, and, if it has a FINGERPRINT, a correct one.
+fn stun_verify(bytes:Arr u8 n,key:Arr u8 k) -> bool
+  = let message=stun_decode(bytes) in if !message.ok || k<1 then false else
+    let integrity=stun_attribute(message,8) in let fingerprint=stun_attribute(message,32808) in
+    if integrity.offset<0 || len(integrity.value)!=20 then false else
+    let authenticated=concat(str_slice(bytes,0,2),stun_word(integrity.offset+4,2),str_slice(bytes,4,integrity.offset)) in
+    let marked=fingerprint.offset<0 || (len(fingerprint.value)==4 && fingerprint.offset+8==n && crypto_equal(stun_word(bit_xor(stun_crc32(str_slice(bytes,0,fingerprint.offset)),1398035790),4),fingerprint.value)) in
+    marked && crypto_equal(hmac_sha1(key,authenticated),integrity.value)
+; An address attribute's value. xor: the XOR- forms (XOR-MAPPED-ADDRESS 32, XOR-PEER-ADDRESS 18, XOR-RELAYED-ADDRESS 22). address: 4 or 16 bytes.
+fn stun_address_bytes(address:Arr u8 a,port:i64,transaction:Arr u8 t,xor:bool) -> Arr u8 _
+  = let mask=concat("\x21\x12\xa4\x42",transaction) in
+    concat("\x00",if a==16 then "\x02" else "\x01",stun_word(if xor then bit_xor(port,8466) else port,2),arr(i in 0..a) if xor then u8(bit_and(bit_xor(str_byte(address,i),str_byte(mask,i)),255)) else address[i])
+type STUNEndpoint = { ok:bool,address:Arr u8 _,port:i64 }
+; The address in an attribute of that kind, as 4 or 16 bytes.
+fn stun_endpoint(message:STUNMessage,kind:i64,xor:bool) -> STUNEndpoint
+  = let a=stun_attribute(message,kind) in let family=str_byte(a.value,1) in let size=if family==1 then 4 else 16 in
+    if a.offset<0 || (family!=1 && family!=2) || len(a.value)!=4+size then STUNEndpoint { ok=false,address="",port=0 } else
+    let mask=concat("\x21\x12\xa4\x42",message.transaction) in
+    STUNEndpoint { ok=true,port=if xor then bit_xor(stun_u16(a.value,2),8466) else stun_u16(a.value,2),
+      address=arr(i in 0..size) u8(bit_and(if xor then bit_xor(str_byte(a.value,4+i),str_byte(mask,i)) else str_byte(a.value,4+i),255)) }
+; ERROR-CODE: the code (401, 438, 487, ...), or 0 when the message has none.
+fn stun_error(message:STUNMessage) -> i64 = let a=stun_attribute(message,9) in if a.offset<0 || len(a.value)<4 then 0 else bit_and(str_byte(a.value,2),7)*100+str_byte(a.value,3)
+fn stun_error_bytes(code:i64,reason:Arr u8 n) -> Arr u8 _ = stun_attr(9,concat("\x00\x00",stun_word(code/100,1),stun_word(code%100,1),reason))

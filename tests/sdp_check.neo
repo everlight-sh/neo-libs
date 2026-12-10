@@ -1,0 +1,26 @@
+import "pkg:sdp" as sdp
+import "std:io"
+import "std:strings"
+; sdp_check MODE < description. Modes: text (read and write back), info (what
+; the first media section says), answer (to an offer, supporting PCMA, PCMU,
+; G722 and telephone events), offer (a fresh audio offer; no input).
+private fn codec_line(c:sdp::SdpCodec) -> Arr u8 _ = concat("codec ",int_text(c.payload)," ",c.name," ",int_text(c.rate)," ",int_text(c.channels)," [",c.parameters,"]\n")
+private fn ours() -> Arr sdp::SdpCodec _
+  = arr(i in 0..4) if i==0 then sdp::sdp_codec(8,"PCMA",8000) else if i==1 then sdp::sdp_codec(0,"PCMU",8000) else if i==2 then sdp::sdp_codec(9,"G722",8000) else sdp::sdp_telephone_event(101,8000)
+private fn info(d:sdp::Sdp) -> Arr u8 _
+  = let media=d.media in if len(media)==0 then "no media\n" else let m=media[0] in
+    let codecs=sdp::sdp_codecs(m) in let cryptos=sdp::sdp_cryptos(m) in
+    concat("media ",m.kind," ",int_text(m.port)," ",m.protocol," at ",sdp::sdp_media_address(d,m)," ",sdp::sdp_direction(d,m),"\n",
+      loop(i=0,out="") while i<len(codecs) next(i+1,check i>=0 in concat(out,codec_line(codecs[i]))) yield out,
+      loop(i=0,out="") while i<len(cryptos) next(i+1,check i>=0 in concat(out,"crypto ",int_text(cryptos[i].tag)," ",cryptos[i].suite," ",cryptos[i].key,"\n")) yield out,
+      "ptime [",sdp::sdp_attribute(m.attributes,"PTIME").value,"] ufrag [",sdp::sdp_attribute(m.attributes,"ice-ufrag").value,"] candidates ",int_text(len(sdp::sdp_attribute_values(m.attributes,"candidate"))),"\n")
+effect(fs,env) fn main() -> unit
+  = let mode=cli_arg(1).value in
+    if str_equal(mode,"offer") then let out=print_out(sdp::sdp_text(sdp::sdp_audio_offer("192.0.2.10",40000,"1234","1",ours(),"sendrecv",20))) in noop() else
+    let read=file_read(0,1048576) in check read.ok in let parsed=sdp::sdp_parse(read.value) in
+    if !parsed.ok then let out=print_out(concat("error: ",parsed.error.message,"\n")) in noop() else
+    if str_equal(mode,"info") then let out=print_out(info(parsed.value)) in noop() else
+    if str_equal(mode,"answer") then
+      let answer=sdp::sdp_answer(parsed.value,"198.51.100.7",50000,"99","1",ours(),20) in
+      let out=print_out(if answer.ok then sdp::sdp_text(answer.value) else concat("error: ",answer.error.message,"\n")) in noop()
+    else let out=print_out(sdp::sdp_text(parsed.value)) in noop()

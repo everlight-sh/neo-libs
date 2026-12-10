@@ -1,0 +1,64 @@
+import "std:strings"
+import "message.neo"
+; SIP dialogs (RFC 3261 12): the state two user agents share for a call, made
+; from the INVITE and its response, used to build every later request (ACK,
+; BYE, re-INVITE, UPDATE, INFO) and to accept the other side's.
+; state: 0 early, 1 confirmed, 2 ended.
+type SipDialog = { ok:bool, caller:bool, state:i64, call:Arr u8 _, local:Arr u8 _, remote:Arr u8 _, target:Arr u8 _, routes:Arr Arr u8 _ _, sent:i64, received:i64, invite:i64 }
+type SipDialogRequest = { dialog:SipDialog, message:SipMessage }
+; status 0: accept the request. Otherwise answer with that status.
+type SipDialogCheck = { dialog:SipDialog, status:i64 }
+private fn sip_no_routes() -> Arr Arr u8 _ _ = arr(i in 0..0) ""
+fn sip_no_dialog() -> SipDialog = SipDialog { ok=false,caller=false,state=2,call="",local="",remote="",target="",routes=sip_no_routes(),sent=0,received=0-1,invite=0 }
+private fn sip_contact_uri(message:SipMessage) -> Arr u8 _ = sip_address(sip_text_at(sip_headers(message,"Contact"),0)).uri
+; The caller's side, from its INVITE and a response that has a To tag (101-299). Record-Route is taken bottom to top.
+fn sip_dialog_caller(request:SipMessage,response:SipMessage) -> SipDialog
+  = let to=sip_header(response,"To").value in let routes=sip_headers(response,"Record-Route") in let target=sip_contact_uri(response) in
+    if response.status<=100 || response.status>=300 || len(sip_tag(to))==0 || len(target)==0 then sip_no_dialog() else
+    SipDialog { ok=true,caller=true,state=if response.status>=200 then 1 else 0,call=sip_header(request,"Call-ID").value,local=sip_header(request,"From").value,remote=to,target=target,
+      routes=arr(i in 0..len(routes)) sip_text_at(routes,len(routes)-1-i),sent=sip_cseq(request).number,received=0-1,invite=sip_cseq(request).number }
+; The called side, from the INVITE and the response it sends (which carries its To tag). Record-Route is taken top to bottom.
+fn sip_dialog_callee(request:SipMessage,response:SipMessage) -> SipDialog
+  = let to=sip_header(response,"To").value in let target=sip_contact_uri(request) in
+    if response.status<=100 || response.status>=300 || len(sip_tag(to))==0 || len(target)==0 then sip_no_dialog() else
+    SipDialog { ok=true,caller=false,state=if response.status>=200 then 1 else 0,call=sip_header(request,"Call-ID").value,local=to,remote=sip_header(request,"From").value,target=target,
+      routes=sip_headers(request,"Record-Route"),sent=0,received=sip_cseq(request).number,invite=sip_cseq(request).number }
+; A later response to the same INVITE: a 2xx confirms an early dialog and may move the remote target.
+fn sip_dialog_response(dialog:SipDialog,response:SipMessage) -> SipDialog
+  = if !dialog.ok || dialog.state==2 then dialog else
+    if response.status>=300 && dialog.state==0 then dialog with { state=2 } else
+    if response.status<200 || response.status>=300 then dialog else
+    let target=sip_contact_uri(response) in dialog with { state=1,target=if dialog.caller && len(target)>0 then target else dialog.target }
+fn sip_dialog_key(dialog:SipDialog) -> Arr u8 _ = concat(dialog.call,"|",sip_tag(dialog.local),"|",sip_tag(dialog.remote))
+; The key of the dialog a message from the other side belongs to.
+fn sip_dialog_key_of(message:SipMessage) -> Arr u8 _
+  = let from=sip_tag(sip_header(message,"From").value) in let to=sip_tag(sip_header(message,"To").value) in
+    concat(sip_header(message,"Call-ID").value,"|",if message.request then to else from,"|",if message.request then from else to)
+private fn sip_dialog_build(dialog:SipDialog,method:Arr u8 m,via:Arr u8 v,number:i64) -> SipMessage
+  = let routes=dialog.routes in let first=sip_text_at(routes,0) in
+    ; A first hop that is a loose router (;lr) is kept in Route; a strict one becomes the Request-URI and the target goes last.
+    let loose=len(routes)==0 || sip_parameter(sip_uri(sip_address(first).uri).parameters,"lr").present in
+    let base=sip_request(method,if loose then dialog.target else sip_address(first).uri,via,dialog.local,dialog.remote,dialog.call,number) in
+    let routed=loop(i=(if loose then 0 else 1),m=base) while i<len(routes) next(i+1,sip_with_header(m,"Route",sip_text_at(routes,i))) yield m in
+    if loose then routed else sip_with_header(routed,"Route",concat("<",dialog.target,">"))
+; The next request inside the dialog (BYE, INVITE, UPDATE, INFO, ...). A BYE ends the dialog on this side.
+fn sip_dialog_request(dialog:SipDialog,method:Arr u8 m,via:Arr u8 v) -> SipDialogRequest
+  = let number=dialog.sent+1 in
+    SipDialogRequest { dialog=dialog with { sent=number,state=if str_equal(method,"BYE") then 2 else dialog.state,invite=if str_equal(method,"INVITE") then number else dialog.invite },message=sip_dialog_build(dialog,method,via,number) }
+; The ACK for a 2xx to the dialog's latest INVITE: a request of its own (new branch), with the INVITE's CSeq number.
+fn sip_dialog_ack(dialog:SipDialog,via:Arr u8 v) -> SipMessage = sip_dialog_build(dialog,"ACK",via,dialog.invite)
+; A request from the other side that matched this dialog: its CSeq must be higher than the last (but ACK and CANCEL, which repeat one).
+fn sip_dialog_receive(dialog:SipDialog,request:SipMessage) -> SipDialogCheck
+  = let cseq=sip_cseq(request) in
+    if !dialog.ok || dialog.state==2 then SipDialogCheck { dialog=dialog,status=481 } else
+    if !cseq.ok then SipDialogCheck { dialog=dialog,status=400 } else
+    if str_equal(request.method,"ACK") || str_equal(request.method,"CANCEL") then SipDialogCheck { dialog=dialog,status=0 } else
+    if dialog.received>=0 && cseq.number<=dialog.received then SipDialogCheck { dialog=dialog,status=500 } else
+    let target=sip_contact_uri(request) in let refresh=(str_equal(request.method,"INVITE") || str_equal(request.method,"UPDATE")) && len(target)>0 in
+    SipDialogCheck { dialog=dialog with { received=cseq.number,state=if str_equal(request.method,"BYE") then 2 else dialog.state,target=if refresh then target else dialog.target },status=0 }
+; DTMF by INFO (application/dtmf-relay): "Signal=5\r\nDuration=160\r\n".
+fn sip_dtmf_body(signal:Arr u8 n,duration:i64) -> Arr u8 _ = concat("Signal=",signal,"\r\nDuration=",int_text(duration),"\r\n")
+; The signal of a dtmf-relay body ("5", "*", "#", "A"), or "".
+fn sip_dtmf_signal(body:Arr u8 n) -> Arr u8 _
+  = let at=str_find(sip_lower(body),"signal") in if !at.present then "" else
+    let equals=sip_find(body,61,at.value) in let stop=loop(i=equals+1) while i<n && sip_byte(body,i)!=13 && sip_byte(body,i)!=10 next(i+1) yield i in sip_trim(str_slice(body,equals+1,stop))

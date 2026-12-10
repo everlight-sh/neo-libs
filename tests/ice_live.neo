@@ -1,0 +1,33 @@
+import "pkg:ice" as ice
+import "std:datagram"
+import "std:reactor"
+import "std:random"
+import "std:io"
+import "std:strings"
+; ice_live ROLE OWN_PORT REMOTE_PORT [REMOTE_PASSWORD]: an agent on 127.0.0.1:OWN_PORT (ROLE controlling or controlled; both-a and both-b each start as controlling)
+; connects to one on REMOTE_PORT, then sends a line over the chosen pair and prints the one it gets.
+type Live = { agent:ice::IceAgent,heard:Arr u8 _,said:bool,log:Arr u8 _ }
+private effect(net,time,process) fn turn(socket:Datagram,cancellation:Cancellation,live:Live) -> Live
+  = let now=monotonic_ms().value in let step=ice::ice_next(live.agent,now,random_bytes(12).value) in
+    let sent=if step.send then datagram_try_send(socket,step.host,step.port,step.bytes).ok else false in
+    let route=ice::ice_route(step.agent) in let say=route.ok && !live.said in let told=if say then datagram_try_send(socket,route.host,route.port,"hello from neo").ok else false in
+    let wake=ice::ice_wake(step.agent,now) in let wait=if step.send then 5 else if wake-now<5 then 5 else if wake-now>50 then 50 else wake-now in
+    let got=datagram_receive(socket,65507,deadline_after(wait).value,cancellation) in
+    let base=live with { agent=step.agent,said=live.said || say,log=if step.send && len(live.log)<4000 then concat(live.log,"sent ",int_text(len(step.bytes))," to ",int_text(step.port),"\n") else live.log } in
+    if !got.ok then base else
+    let seen=ice::ice_receive(step.agent,0,got.bytes,got.host,got.port,monotonic_ms().value) in
+    let answered=if len(seen.reply)>0 then datagram_try_send(socket,got.host,got.port,seen.reply).ok else false in
+    base with { agent=seen.agent,heard=if seen.stun then base.heard else got.bytes }
+effect(fs,net,env,time,process) fn main() -> unit
+  = let first=str_equal(cli_arg(1).value,"controlling") || str_equal(cli_arg(1).value,"both-a") in let controlling=!str_equal(cli_arg(1).value,"controlled") in let own=int_parse(cli_arg(2).value).value in let remote=int_parse(cli_arg(3).value).value in
+    let password=if cli_arg(4).present then cli_arg(4).value else if first then "controlledpassword0123456789" else "controllingpassword012345678" in
+    using socket=udp_bind_ipv4("127.0.0.1",own) in using cancellation=new_cancellation() in
+    let me=ice::ice_agent(controlling,random_bytes(8).value,if first then "ctlg" else "ctld",if first then "controllingpassword012345678" else "controlledpassword0123456789") in
+    let parsed=ice::ice_candidate_parse(concat("a=candidate:1 1 udp 2130706431 127.0.0.1 ",int_text(remote)," typ host")) in check parsed.ok in
+    ; A second remote candidate nobody listens on: its checks must fail without stopping the first.
+    let dead=ice::ice_candidate_parse("candidate:9 1 udp 2130706175 127.0.0.1 9 typ host") in check dead.ok in
+    let ready=ice::ice_add_remote(ice::ice_add_remote(ice::ice_remote_credentials(ice::ice_add_local(me,ice::ice_host("127.0.0.1",own,1,65535)),if first then "ctld" else "ctlg",password),parsed.value),dead.value) in
+    let out=print_out(concat("local ",ice::ice_candidate_text(ice::ice_candidate_at(ready.locals,0)),"\n")) in let until=monotonic_ms().value+12000 in
+    let done=loop(live=Live { agent=ready,heard="",said=false,log="" }) while monotonic_ms().value<until && !(live.agent.state==3 || (live.said && len(live.heard)>0)) next(turn(socket,cancellation,live)) yield live in
+    let route=ice::ice_route(done.agent) in
+    let out=print_out(concat("state ",int_text(done.agent.state)," role ",if done.agent.controlling then "controlling" else "controlled"," route ",if route.ok then concat(route.host,":",int_text(route.port)) else "none"," heard [",done.heard,"]\n")) in noop()

@@ -1,0 +1,80 @@
+import "pkg:sip" as sip
+import "pkg:sdp" as sdp
+import "std:datagram"
+import "std:reactor"
+import "std:io"
+import "std:strings"
+; sip_live call PORT: calls a SIP agent on 127.0.0.1:PORT over UDP, answers its
+; challenge, acknowledges the answer, sends a DTMF digit by INFO and hangs up.
+; sip_live answer PORT: is the called side of the same exchange.
+type Run = { t:sip::SipTransaction, done:bool, ok:bool, response:sip::SipMessage, log:Arr u8 _ }
+type Side = { dialog:sip::SipDialog, done:bool, log:Arr u8 _ }
+private fn codecs() -> Arr sdp::SdpCodec _
+  = arr(i in 0..3) if i==0 then sdp::SdpCodec { payload=8,name="PCMA",rate=8000,channels=1,parameters="" } else if i==1 then sdp::SdpCodec { payload=0,name="PCMU",rate=8000,channels=1,parameters="" }
+    else sdp::SdpCodec { payload=101,name="telephone-event",rate=8000,channels=1,parameters="0-16" }
+private fn first_codec(s:sdp::Sdp) -> Arr u8 _ = let media=s.media in if len(media)==0 then "?" else let found=sdp::sdp_codecs(media[0]) in if len(found)==0 then "?" else found[0].name
+private effect(net) fn put(socket:Datagram,host:Arr u8 _,port:i64,bytes:Arr u8 n) -> unit = if n==0 then noop() else let sent=datagram_try_send(socket,host,port,bytes) in noop()
+; One wait: a datagram for this transaction, or its timer.
+private effect(net,time,process) fn turn(socket:Datagram,cancellation:Cancellation,host:Arr u8 _,port:i64,run:Run) -> Run
+  = let now=monotonic_ms().value in let wake=sip::sip_wake(run.t) in let wait=if wake<0 || wake-now>1000 then 1000 else if wake-now<1 then 1 else wake-now in
+    let got=datagram_receive(socket,65507,deadline_after(wait).value,cancellation) in let now=monotonic_ms().value in
+    if !got.ok then (let step=sip::sip_tick(run.t,now) in let sent=put(socket,host,port,step.send) in run with { t=step.transaction,done=step.timeout || sip::sip_ended(step.transaction) }) else
+    let parsed=sip::sip_parse(got.bytes) in
+    if !parsed.ok || parsed.value.request || !str_equal(sip::sip_transaction_key(parsed.value),run.t.key) then run else
+    let step=sip::sip_client_receive(run.t,parsed.value,now) in let sent=put(socket,host,port,step.send) in
+    if !step.deliver then run with { t=step.transaction } else
+    run with { t=step.transaction,done=parsed.value.status>=200,ok=parsed.value.status>=200,response=parsed.value,log=concat(run.log," ",int_text(parsed.value.status)) }
+; Sends a request and waits for its final response.
+private effect(net,time,process) fn settle(socket:Datagram,cancellation:Cancellation,host:Arr u8 _,port:i64,request:sip::SipMessage) -> Run
+  = let start=sip::sip_client_start(request,false,monotonic_ms().value) in let sent=put(socket,host,port,start.send) in
+    loop(run=Run { t=start.transaction,done=false,ok=false,response=sip::sip_empty(),log=request.method }) while !run.done next(turn(socket,cancellation,host,port,run)) yield run
+private effect(fs,net,time,process) fn call(port:i64) -> unit
+  = using socket=udp_bind_ipv4("127.0.0.1",0) in using cancellation=new_cancellation() in let mine=datagram_local_port(socket).value in
+    let uri=concat("sip:peer@127.0.0.1:",int_text(port)) in let from="\"Neo\" <sip:neo@127.0.0.1>;tag=neo4411" in let contact=concat("<sip:neo@127.0.0.1:",int_text(mine),">") in
+    let offer=sdp::sdp_text(sdp::sdp_audio_offer("127.0.0.1",41000,"4411","1",codecs(),"sendrecv",20)) in
+    let first=sip::sip_with_body(sip::sip_with_header(sip::sip_request("INVITE",uri,sip::sip_via_text("UDP","127.0.0.1",mine,"z9hG4bKneo1"),from,"<sip:peer@127.0.0.1>","neo-call-4411@127.0.0.1",1),"Contact",contact),"application/sdp",offer) in
+    let refused=settle(socket,cancellation,"127.0.0.1",port,first) in let out=print_out(concat(refused.log,"\n")) in
+    let challenge=sip::sip_challenge(sip::sip_header(refused.response,"Proxy-Authenticate").value) in check challenge.ok in
+    let second=sip::sip_with_header(sip::sip_with_body(sip::sip_with_header(sip::sip_request("INVITE",uri,sip::sip_via_text("UDP","127.0.0.1",mine,"z9hG4bKneo2"),from,"<sip:peer@127.0.0.1>","neo-call-4411@127.0.0.1",2),"Contact",contact),"application/sdp",offer),
+      "Proxy-Authorization",sip::sip_authorization(challenge,"neo","secret","INVITE",uri,"5ccc069c403ebaf9",1)) in
+    let answered=settle(socket,cancellation,"127.0.0.1",port,second) in let dialog=sip::sip_dialog_caller(second,answered.response) in
+    let theirs=sdp::sdp_parse(answered.response.body) in
+    let out=print_out(concat(answered.log," dialog ",if dialog.ok && dialog.state==1 then "confirmed" else "none"," codec ",if theirs.ok then first_codec(theirs.value) else "?","\n")) in
+    if !dialog.ok then noop() else
+    let acked=put(socket,"127.0.0.1",port,sip::sip_text(sip::sip_dialog_ack(dialog,sip::sip_via_text("UDP","127.0.0.1",mine,"z9hG4bKneo3")))) in
+    let info=sip::sip_dialog_request(dialog,"INFO",sip::sip_via_text("UDP","127.0.0.1",mine,"z9hG4bKneo4")) in
+    let pressed=settle(socket,cancellation,"127.0.0.1",port,sip::sip_with_body(info.message,"application/dtmf-relay",sip::sip_dtmf_body("5",160))) in let out=print_out(concat(pressed.log,"\n")) in
+    let bye=sip::sip_dialog_request(info.dialog,"BYE",sip::sip_via_text("UDP","127.0.0.1",mine,"z9hG4bKneo5")) in
+    let ended=settle(socket,cancellation,"127.0.0.1",port,bye.message) in let out=print_out(concat(ended.log,"\n")) in noop()
+; The called side answers one request.
+private effect(net,time,process) fn attend(socket:Datagram,cancellation:Cancellation,port:i64,side:Side) -> Side
+  = let got=datagram_receive(socket,65507,deadline_after(1000).value,cancellation) in if !got.ok then side else
+    let parsed=sip::sip_parse(got.bytes) in if !parsed.ok || !parsed.value.request then side else
+    let request=parsed.value in let now=monotonic_ms().value in let method=request.method in
+    if str_equal(method,"ACK") then side with { log=concat(side.log,"ack\n") } else
+    let started=sip::sip_server_start(request,false,now) in
+    if str_equal(method,"INVITE") then
+      (let given=sip::sip_header(request,"Proxy-Authorization") in
+       if !given.present then
+         (let refusal=sip::sip_with_header(sip::sip_response(request,407,"neo7"),"Proxy-Authenticate",sip::sip_challenge_text("neo.example","b7c9e1f0a2d44d5e",if port%2==0 then "MD5" else "SHA-256",false)) in
+          let sent=put(socket,got.host,got.port,sip::sip_server_respond(started.transaction,refusal,now).send) in side with { log=concat(side.log,"challenged\n") })
+       else if !sip::sip_credentials_valid(sip::sip_credentials(given.value),"INVITE","secret") then
+         (let sent=put(socket,got.host,got.port,sip::sip_server_respond(started.transaction,sip::sip_response(request,403,"neo7"),now).send) in side with { log=concat(side.log,"wrong password\n") })
+       else
+         (let offer=sdp::sdp_parse(request.body) in let answer=sdp::sdp_answer(offer.value,"127.0.0.1",42000,"7","1",codecs(),20) in
+          let ringing=sip::sip_server_respond(started.transaction,sip::sip_response(request,180,"neo8"),now) in let sent=put(socket,got.host,got.port,ringing.send) in
+          let ok=sip::sip_with_body(sip::sip_with_header(sip::sip_response(request,200,"neo8"),"Contact",concat("<sip:neo@127.0.0.1:",int_text(port),">")),"application/sdp",sdp::sdp_text(answer.value)) in
+          let sent=put(socket,got.host,got.port,sip::sip_server_respond(ringing.transaction,ok,now).send) in
+          side with { dialog=sip::sip_dialog_callee(request,ok),log=concat(side.log,"authorized ",sip::sip_credentials(given.value).user," answered ",if offer.ok && answer.ok then first_codec(answer.value) else "nothing","\n") }))
+    else
+      (let checked=sip::sip_dialog_receive(side.dialog,request) in let matches=str_equal(sip::sip_dialog_key_of(request),sip::sip_dialog_key(side.dialog)) in
+       let status=if !matches then 481 else if checked.status!=0 then checked.status else 200 in
+       let sent=put(socket,got.host,got.port,sip::sip_server_respond(started.transaction,sip::sip_response(request,status,""),now).send) in
+       side with { dialog=if matches then checked.dialog else side.dialog,done=str_equal(method,"BYE"),
+         log=concat(side.log,sip::sip_lower(method)," ",int_text(status),if str_equal(method,"INFO") then concat(" signal ",sip::sip_dtmf_signal(request.body)) else "","\n") })
+private effect(fs,net,time,process) fn answer(port:i64) -> unit
+  = using socket=udp_bind_ipv4("127.0.0.1",port) in using cancellation=new_cancellation() in let ready=print_out("listening\n") in let until=monotonic_ms().value+15000 in
+    let side=loop(side=Side { dialog=sip::sip_no_dialog(),done=false,log="" }) while !side.done && monotonic_ms().value<until next(attend(socket,cancellation,port,side)) yield side in
+    let out=print_out(concat(side.log,if side.done then "done\n" else "timed out\n")) in noop()
+effect(fs,net,env,time,process) fn main() -> unit
+  = let port=int_parse(cli_arg(2).value) in check port.ok in if str_equal(cli_arg(1).value,"call") then call(port.value) else answer(port.value)

@@ -1,0 +1,11 @@
+import "pkg:ice" as ice
+import "std:io"
+import "std:strings"
+; ice_check < candidate lines: each parsed and written back, then pair priorities.
+private fn nth(text:Arr u8 n,k:i64) -> Arr u8 _
+  = let start=loop(i=0,seen=0) while i<n && seen<k next(i+1,if str_byte(text,i)==10 then seen+1 else seen) yield i in let stop=loop(i=start) while i<n && str_byte(text,i)!=10 next(i+1) yield i in str_slice(text,start,stop)
+effect(fs,env) fn main() -> unit
+  = let read=file_read(0,65536) in check read.ok in let lines=loop(i=0,count=0) while i<len(read.value) next(i+1,if str_byte(read.value,i)==10 then count+1 else count) yield count in
+    let out=print_out(loop(k=0,out="") while k<lines next(k+1,let c=ice::ice_candidate_parse(nth(read.value,k)) in concat(out,if c.ok then concat(ice::ice_candidate_text(c.value)," | ",c.value.kind," ",c.value.host," ",int_text(c.value.port)," ",c.value.related_host," ",int_text(c.value.related_port)) else "bad","\n")) yield out) in
+    let out=print_out(concat("priorities ",int_text(ice::ice_priority("host",65535,1))," ",int_text(ice::ice_priority("srflx",65535,1))," ",int_text(ice::ice_priority("prflx",65535,2))," ",int_text(ice::ice_priority("relay",0,1)),
+      " pair ",int_text(ice::ice_pair_priority(2130706431,1694498815))," ",int_text(ice::ice_pair_priority(1694498815,2130706431)),"\n")) in noop()

@@ -132,6 +132,31 @@ class ProviderStreaming(unittest.TestCase):
         self.assertEqual(self.serve(3,sse([chunk({'content':'Hello'}),chunk({},'stop'),'[DONE]']),check),'created text=Hello completed=stop ok')
         self.assertEqual(self.serve(3,sse([chunk({'content':'Hello'}),chunk({},'stop')]),check),'created text=Hello error 5')
 
+    def test_kept_connection_and_refusal_body(self):
+        """Several requests on one connection, and a refusal whose body reaches the error."""
+        chunk=lambda delta,finish=None:json.dumps({'id':'c1','choices':[{'index':0,'delta':delta,'finish_reason':finish}]})
+        stream=sse([chunk({'content':'Hello'}),chunk({},'stop'),'[DONE]']);seen=[]
+        def answers(plan):
+            def handler(c,stop):
+                for kind in plan:
+                    header,body=request(c);seen.append(header.lower())
+                    if kind=='stream':
+                        c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n')
+                        for i in range(0,len(stream),7):
+                            part=stream[i:i+7];c.sendall(hex(len(part))[2:].encode()+b'\r\n'+part+b'\r\n')
+                        c.sendall(b'0\r\n\r\n')
+                    elif kind=='refuse':
+                        text=b'{"error":{"type":"rate_limit_error","message":"slow down"}}';c.sendall(b'HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n'%len(text)+text)
+                    elif kind=='long':
+                        text=b'x'*10000;c.sendall(b'HTTP/1.1 500 Internal Server Error\r\nContent-Length: %d\r\nConnection: close\r\n\r\n'%len(text)+text)
+            return handler
+        with peer(answers(['stream','stream','refuse','stream'])) as port:out=run(self.binary,port,3,4).decode().splitlines()
+        self.assertEqual(out,['created text=Hello completed=stop ok reusable','created text=Hello completed=stop ok reusable',
+            'error 429 provider rejected request or did not return SSE: {"error":{"type":"rate_limit_error","message":"slow down"}} reusable','created text=Hello completed=stop ok reusable'])
+        self.assertEqual(len(seen),4)
+        for header in seen:self.assertNotIn(b'connection: close',header)
+        with peer(answers(['long'])) as port:out=run(self.binary,port,3,2).decode().splitlines()
+        self.assertEqual(out,['error 500 provider rejected request or did not return SSE: '+'x'*4096+' closed'])
     def test_content_type(self):
         """A 200 stream with no Content-Type is read; one that names another type is rejected."""
         chunk=lambda delta,finish=None:json.dumps({'id':'c1','choices':[{'index':0,'delta':delta,'finish_reason':finish}]})

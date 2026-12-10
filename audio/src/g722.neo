@@ -1,0 +1,120 @@
+import "std:errors"
+; G.722 (ITU-T, 64 kbit/s): 16 kHz mono PCM16 little endian <-> one byte per
+; two samples. Two sub-bands split by a 24-tap quadrature mirror filter; the
+; low band is 6-bit and the high band 2-bit adaptive differential PCM. The
+; encoder and decoder each carry state from one call to the next, so a stream
+; may be fed in pieces of any even number of samples. Bit-exact with the
+; reference implementation used by SIP stacks (spandsp's), except that the
+; decoder saturates output samples where that one wraps.
+type G722Band = { s:i64, sp:i64, sz:i64, r1:i64, r2:i64, a1:i64, a2:i64, p1:i64, p2:i64, d:Arr i64 _, b:Arr i64 _, nb:i64, det:i64 }
+type G722Tables = { q6:Arr i64 _, iln:Arr i64 _, ilp:Arr i64 _, wl:Arr i64 _, rl42:Arr i64 _, ilb:Arr i64 _, qm4:Arr i64 _, qm6:Arr i64 _, qmf:Arr i64 _ }
+type G722Encoder = { low:G722Band, high:G722Band, x:Arr i64 _ }
+type G722Decoder = { low:G722Band, high:G722Band, x:Arr i64 _ }
+type G722Encoded = { state:G722Encoder, bytes:Arr u8 _, ok:bool, error:Error }
+type G722Decoded = { state:G722Decoder, pcm:Arr u8 _ }
+private fn g722_sat(v:i64) -> i64 = if v>32767 then 32767 else if v<0-32768 then 0-32768 else v
+private fn g722_sar(v:i64,n:i64) -> i64 = arithmetic_shift_right(v,n)
+private fn g722_at(borrow values:Arr i64 _,i:i64) -> i64 = if i>=0 && i<len(values) then values[i] else 0
+; Signed decimal numbers separated by commas.
+private fn g722_numbers(text:Arr u8 n,count:i64{count>=0}) -> Arr i64 _
+  = let starts=loop(i=0,k=0,at=arr(j in 0..count) 0) while i<n && k<count
+      next(i+1,if i==0 || (i>0 && check i-1>=0 in text[i-1]==',') then k+1 else k,
+        if i==0 || (i>0 && check i-1>=0 in text[i-1]==',') then (check k>=0 && k<len(at) in set(at,k,i)) else at) yield at in
+    arr(j in 0..count) check j<len(starts) in let from=starts[j] in
+      let negative=from>=0 && from<n && text[from]=='-' in
+      let value=loop(i=(if negative then from+1 else from),v=0) while i>=0 && i<n && text[i]!=',' next(i+1,v*10+i64(text[i])-48) yield v in
+      if negative then 0-value else value
+private fn g722_tables() -> G722Tables
+  = G722Tables {
+      q6=g722_numbers("0,35,72,110,150,190,233,276,323,370,422,473,530,587,650,714,786,858,940,1023,1121,1219,1339,1458,1612,1765,1980,2195,2557,2919,0,0",32),
+      iln=g722_numbers("0,63,62,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,0",32),
+      ilp=g722_numbers("0,61,60,59,58,57,56,55,54,53,52,51,50,49,48,47,46,45,44,43,42,41,40,39,38,37,36,35,34,33,32,0",32),
+      wl=g722_numbers("-60,-30,58,172,334,538,1198,3042",8),
+      rl42=g722_numbers("0,7,6,5,4,3,2,1,7,6,5,4,3,2,1,0",16),
+      ilb=g722_numbers("2048,2093,2139,2186,2233,2282,2332,2383,2435,2489,2543,2599,2656,2714,2774,2834,2896,2960,3025,3091,3158,3228,3298,3371,3444,3520,3597,3676,3756,3838,3922,4008",32),
+      qm4=g722_numbers("0,-20456,-12896,-8968,-6288,-4240,-2584,-1200,20456,12896,8968,6288,4240,2584,1200,0",16),
+      qm6=g722_numbers("-136,-136,-136,-136,-24808,-21904,-19008,-16704,-14984,-13512,-12280,-11192,-10232,-9360,-8576,-7856,-7192,-6576,-6000,-5456,-4944,-4464,-4008,-3576,-3168,-2776,-2400,-2032,-1688,-1360,-1040,-728,24808,21904,19008,16704,14984,13512,12280,11192,10232,9360,8576,7856,7192,6576,6000,5456,4944,4464,4008,3576,3168,2776,2400,2032,1688,1360,1040,728,432,136,-432,-136",64),
+      qmf=g722_numbers("3,-11,12,32,-210,951,3876,-805,362,-156,53,-11",12) }
+private fn g722_band(det:i64) -> G722Band
+  = G722Band { s=0,sp=0,sz=0,r1=0,r2=0,a1=0,a2=0,p1=0,p2=0,d=arr(i in 0..7) 0,b=arr(i in 0..7) 0,nb=0,det=det }
+fn g722_encoder() -> G722Encoder = G722Encoder { low=g722_band(32),high=g722_band(8),x=arr(i in 0..24) 0 }
+fn g722_decoder() -> G722Decoder = G722Decoder { low=g722_band(32),high=g722_band(8),x=arr(i in 0..24) 0 }
+; The predictor update shared by both bands and both directions (block 4 of the recommendation).
+private fn g722_block4(band:G722Band,d:i64) -> G722Band
+  = check len(band.d)==7 && len(band.b)==7 in
+    let r0=g722_sat(band.s+d) in let p0=g722_sat(band.sz+d) in
+    let n0=p0<0 in let n1=band.p1<0 in let n2=band.p2<0 in
+    let w1=g722_sat(shift_left(band.a1,2)) in let w2=if n0==n1 then 0-w1 else w1 in let w2=if w2>32767 then 32767 else w2 in
+    let w3=g722_sar(w2,7)+(if n0==n2 then 128 else 0-128)+g722_sar(band.a2*32512,15) in
+    let ap2=if w3>12288 then 12288 else if w3<0-12288 then 0-12288 else w3 in
+    let ap1=g722_sat((if n0==n1 then 192 else 0-192)+g722_sar(band.a1*32640,15)) in let limit=g722_sat(15360-ap2) in
+    let ap1=if ap1>limit then limit else if ap1<0-limit then 0-limit else ap1 in
+    let step=if d==0 then 0 else 128 in let old=band.d in let weights=band.b in
+    let b=arr(i in 0..7) if i==0 then 0 else g722_sat((if (g722_at(old,i)<0)==(d<0) then step else 0-step)+g722_sar(g722_at(weights,i)*32640,15)) in
+    let moved=arr(i in 0..7) if i==0 then 0 else if i==1 then d else g722_at(old,i-1) in
+    let sp=g722_sat(g722_sar(ap1*g722_sat(r0+r0),15)+g722_sar(ap2*g722_sat(band.r1+band.r1),15)) in
+    let sz=g722_sat(loop(i=1,total=0) while i<7 next(i+1,total+g722_sar(g722_at(b,i)*g722_sat(g722_at(moved,i)+g722_at(moved,i)),15)) yield total) in
+    G722Band { s=g722_sat(sp+sz),sp=sp,sz=sz,r1=r0,r2=band.r1,a1=ap1,a2=ap2,p1=p0,p2=band.p1,d=moved,b=b,nb=band.nb,det=band.det }
+; The step size that follows a log scale factor.
+private fn g722_scale(nb:i64,base:i64,borrow ilb:Arr i64 _) -> i64
+  = check len(ilb)==32 in let index=bit_and(g722_sar(nb,6),31) in let shift=base-g722_sar(nb,11) in
+    shift_left(if shift<0 then shift_left(g722_at(ilb,index),0-shift) else g722_sar(g722_at(ilb,index),if shift>62 then 62 else shift),2)
+private fn g722_clamp(v:i64,top:i64) -> i64 = if v<0 then 0 else if v>top then top else v
+private fn g722_pcm(borrow pcm:Arr u8 n,index:i64) -> i64
+  = let at=index*2 in if at<0 || at+1>=n then 0 else let v=i64(pcm[at])+i64(pcm[at+1])*256 in if v>=32768 then v-65536 else v
+type G722Pair = { low:G722Band, high:G722Band, code:i64 }
+private fn g722_encode_pair(low:G722Band,high:G722Band,xlow:i64,xhigh:i64,borrow t:G722Tables) -> G722Pair
+  = check len(t.q6)==32 && len(t.iln)==32 && len(t.ilp)==32 && len(t.qm4)==16 && len(t.rl42)==16 && len(t.wl)==8 in
+    let el=g722_sat(xlow-low.s) in let size=if el>=0 then el else 0-(el+1) in
+    let level=loop(i=1,found=false) while !found && i<30 next(if size<g722_sar(g722_at(t.q6,i)*low.det,12) then i else i+1,size<g722_sar(g722_at(t.q6,i)*low.det,12)) yield i in
+    check level>=1 && level<=30 in let ilow=if el<0 then g722_at(t.iln,level) else g722_at(t.ilp,level) in
+    let ril=bit_and(g722_sar(ilow,2),15) in let dlow=g722_sar(low.det*g722_at(t.qm4,ril),15) in let il4=bit_and(g722_at(t.rl42,ril),7) in
+    let nb=g722_clamp(g722_sar(low.nb*127,7)+g722_at(t.wl,il4),18432) in
+    let low=g722_block4(low with { nb=nb,det=g722_scale(nb,8,t.ilb) },dlow) in
+    let eh=g722_sat(xhigh-high.s) in let size=if eh>=0 then eh else 0-(eh+1) in
+    let outer=size>=g722_sar(high.det*564,12) in
+    ; Codes: negative outer 0, negative inner 1, positive outer 2, positive inner 3.
+    let ihigh=if eh<0 then (if outer then 0 else 1) else (if outer then 2 else 3) in
+    let step=if outer then 7408 else 1616 in let dhigh=g722_sar(high.det*(if eh<0 then 0-step else step),15) in
+    let nb=g722_clamp(g722_sar(high.nb*127,7)+(if outer then 798 else 0-214),22528) in
+    let high=g722_block4(high with { nb=nb,det=g722_scale(nb,10,t.ilb) },dhigh) in
+    G722Pair { low=low,high=high,code=bit_or(shift_left(ihigh,6),ilow) }
+type G722Work = { low:G722Band, high:G722Band, x:Arr i64 _, out:Arr u8 _ }
+private fn g722_encode_step(move w:G722Work,borrow pcm:Arr u8 n,j:i64,borrow t:G722Tables) -> G722Work
+  = check len(w.x)==24 && len(t.qmf)==12 in let old=w.x in
+    let x=arr(i in 0..24) if i<22 then g722_at(old,i+2) else if i==22 then g722_pcm(pcm,j*2) else g722_pcm(pcm,j*2+1) in
+    let odd=loop(i=0,total=0) while i<12 next(i+1,total+g722_at(x,i*2)*g722_at(t.qmf,i)) yield total in
+    let even=loop(i=0,total=0) while i<12 next(i+1,total+g722_at(x,i*2+1)*g722_at(t.qmf,11-i)) yield total in
+    let pair=g722_encode_pair(w.low,w.high,g722_sar(even+odd,14),g722_sar(even-odd,14),t) in
+    let out=w.out in check j>=0 && j<len(out) in
+    G722Work { low=pair.low,high=pair.high,x=x,out=set(out,j,u8(bit_and(pair.code,255))) }
+; pcm: 16 kHz mono PCM16 little endian, an even number of samples. One byte comes out for every two samples.
+fn g722_encode(encoder:G722Encoder,pcm:Arr u8 n) -> G722Encoded
+  = if n%4!=0 then G722Encoded { state=encoder,bytes="",ok=false,error=Error { code=22,message="G.722 takes an even number of PCM16 samples",position=n } } else
+    let t=g722_tables() in let pairs=n/4 in
+    let w=loop(j=0,w=G722Work { low=encoder.low,high=encoder.high,x=encoder.x,out=arr(i in 0..pairs) u8(0) }) while j<pairs next(j+1,g722_encode_step(w,pcm,j,t)) yield w in
+    G722Encoded { state=G722Encoder { low=w.low,high=w.high,x=w.x },bytes=w.out,ok=true,error=no_error() }
+private fn g722_decode_step(move w:G722Work,code:i64,j:i64,borrow t:G722Tables) -> G722Work
+  = check len(w.x)==24 && len(t.qmf)==12 && len(t.qm6)==64 && len(t.qm4)==16 && len(t.rl42)==16 && len(t.wl)==8 && j>=0 in
+    let low=w.low in let high=w.high in let old=w.x in
+    let ilow=bit_and(code,63) in let ihigh=bit_and(g722_sar(code,6),3) in
+    let rlow=low.s+g722_sar(low.det*g722_at(t.qm6,ilow),15) in let rlow=if rlow>16383 then 16383 else if rlow<0-16384 then 0-16384 else rlow in
+    let ril=g722_sar(ilow,2) in check ril>=0 && ril<16 in let dlow=g722_sar(low.det*g722_at(t.qm4,ril),15) in
+    let nb=g722_clamp(g722_sar(low.nb*127,7)+g722_at(t.wl,bit_and(g722_at(t.rl42,ril),7)),18432) in
+    let low=g722_block4(low with { nb=nb,det=g722_scale(nb,8,t.ilb) },dlow) in
+    let outer=ihigh==0 || ihigh==2 in let step=if outer then 7408 else 1616 in
+    let dhigh=g722_sar(high.det*(if ihigh<2 then 0-step else step),15) in
+    let rhigh=dhigh+high.s in let rhigh=if rhigh>16383 then 16383 else if rhigh<0-16384 then 0-16384 else rhigh in
+    let nb=g722_clamp(g722_sar(high.nb*127,7)+(if outer then 798 else 0-214),22528) in
+    let high=g722_block4(high with { nb=nb,det=g722_scale(nb,10,t.ilb) },dhigh) in
+    let x=arr(i in 0..24) if i<22 then g722_at(old,i+2) else if i==22 then rlow+rhigh else rlow-rhigh in
+    let second=loop(i=0,total=0) while i<12 next(i+1,total+g722_at(x,i*2)*g722_at(t.qmf,i)) yield total in
+    let first=loop(i=0,total=0) while i<12 next(i+1,total+g722_at(x,i*2+1)*g722_at(t.qmf,11-i)) yield total in
+    let a=g722_sat(g722_sar(first,11)) in let b=g722_sat(g722_sar(second,11)) in
+    let out=w.out in check j*4+3<len(out) in
+    G722Work { low=low,high=high,x=x,out=set(set(set(set(out,j*4,u8(bit_and(a,255))),j*4+1,u8(bit_and(g722_sar(a,8),255))),j*4+2,u8(bit_and(b,255))),j*4+3,u8(bit_and(g722_sar(b,8),255))) }
+; Two PCM16 samples come out for every byte.
+fn g722_decode(decoder:G722Decoder,bytes:Arr u8 n) -> G722Decoded
+  = let t=g722_tables() in
+    let w=loop(j=0,w=G722Work { low=decoder.low,high=decoder.high,x=decoder.x,out=arr(i in 0..(n*4)) u8(0) }) while j<n next(j+1,check j>=0 in g722_decode_step(w,i64(bytes[j]),j,t)) yield w in
+    G722Decoded { state=G722Decoder { low=w.low,high=w.high,x=w.x },pcm=w.out }

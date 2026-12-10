@@ -1,0 +1,132 @@
+import "std:strings"
+import "std:vec"
+import "std:errors"
+; RTCP (RFC 3550, RFC 4585, RFC 5104): reading and writing the control packets
+; that travel beside RTP, and the receiver statistics that fill a report.
+; Packets are not authenticated here: SRTCP comes first.
+type RtcpReport = { ssrc:i64,fraction:i64,lost:i64,highest:i64,jitter:i64,last:i64,delay:i64 }
+; kind 200 sender report: ssrc, ntp_seconds, ntp_fraction, rtp_time, packets, octets, reports.
+; kind 201 receiver report: ssrc, reports.
+; kind 202 source description: sources (one per chunk), text (the first chunk's CNAME).
+; kind 203 goodbye: sources, text (the reason).
+; kind 205 format 1 (NACK): ssrc, media, numbers (the lost sequence numbers).
+; kind 206 format 1 (picture loss): ssrc, media. Format 4 (full intra request): ssrc, media, numbers (its sequence number).
+; kind 206 format 15 (REMB): ssrc, bitrate, sources.
+; Any other packet keeps its bytes after the header in body.
+type RtcpPacket = { kind:i64,format:i64,ssrc:i64,ntp_seconds:i64,ntp_fraction:i64,rtp_time:i64,packets:i64,octets:i64,reports:Arr RtcpReport _,media:i64,sources:Arr i64 _,numbers:Arr i64 _,text:Arr u8 _,bitrate:i64,body:Arr u8 _ }
+sealed type RtcpCompound = { ok:bool,error:Arr u8 _,packets:Vec<RtcpPacket> }
+private fn rtcp_u16(bytes:Arr u8 _,at:i64) -> i64 = str_byte(bytes,at)*256+str_byte(bytes,at+1)
+private fn rtcp_u32(bytes:Arr u8 _,at:i64) -> i64 = rtcp_u16(bytes,at)*65536+rtcp_u16(bytes,at+2)
+private fn rtcp_word(value:i64,width:i64) -> Arr u8 _ = check width>=0 && width<=4 in arr(i in 0..width) u8(bit_and(shift_right(value,(width-1-i)*8),255))
+private fn rtcp_none() -> Arr i64 _ = arr(i in 0..0) 0
+private fn rtcp_no_reports() -> Arr RtcpReport _ = arr(i in 0..0) RtcpReport { ssrc=0,fraction=0,lost=0,highest=0,jitter=0,last=0,delay=0 }
+private fn rtcp_blank(kind:i64,format:i64) -> RtcpPacket
+  = RtcpPacket { kind=kind,format=format,ssrc=0,ntp_seconds=0,ntp_fraction=0,rtp_time=0,packets=0,octets=0,reports=rtcp_no_reports(),media=0,sources=rtcp_none(),numbers=rtcp_none(),text="",bitrate=0,body="" }
+private fn rtcp_report_at(body:Arr u8 _,at:i64) -> RtcpReport
+  = let lost=rtcp_u32(body,at+4)%16777216 in
+    RtcpReport { ssrc=rtcp_u32(body,at),fraction=str_byte(body,at+4),lost=if lost>=8388608 then lost-16777216 else lost,highest=rtcp_u32(body,at+8),jitter=rtcp_u32(body,at+12),last=rtcp_u32(body,at+16),delay=rtcp_u32(body,at+20) }
+private fn rtcp_reports(body:Arr u8 _,at:i64,count:i64) -> Arr RtcpReport _ = arr(i in 0..(if count>0 then count else 0)) rtcp_report_at(body,at+i*24)
+private fn rtcp_sources(body:Arr u8 _,at:i64,count:i64) -> Arr i64 _ = arr(i in 0..(if count>0 then count else 0)) rtcp_u32(body,at+i*4)
+; The k-th sequence number named by a NACK's entries (each a number and a mask of the sixteen after it), or -1.
+private fn rtcp_nack_at(body:Arr u8 n,k:i64) -> i64
+  = loop(j=0,seen=0,found=0-1) while found<0 && j<(n-8)/4*17 next(j+1,
+      let entry=8+j/17*4 in let bit=j%17 in if bit==0 || bit_and(shift_right(rtcp_u16(body,entry+2),bit-1),1)!=0 then seen+1 else seen,
+      let entry=8+j/17*4 in let bit=j%17 in if (bit==0 || bit_and(shift_right(rtcp_u16(body,entry+2),bit-1),1)!=0) && seen==k then (rtcp_u16(body,entry)+bit)%65536 else found) yield found
+private fn rtcp_nack_count(body:Arr u8 n) -> i64
+  = loop(j=0,seen=0) while j<(n-8)/4*17 next(j+1,let entry=8+j/17*4 in let bit=j%17 in if bit==0 || bit_and(shift_right(rtcp_u16(body,entry+2),bit-1),1)!=0 then seen+1 else seen) yield seen
+; body: the packet after its four byte header. count: the header's five bit field.
+private fn rtcp_read(kind:i64,count:i64,body:Arr u8 n) -> RtcpPacket
+  = let blank=rtcp_blank(kind,count) in
+    if kind==200 && n>=24+count*24 then blank with { ssrc=rtcp_u32(body,0),ntp_seconds=rtcp_u32(body,4),ntp_fraction=rtcp_u32(body,8),rtp_time=rtcp_u32(body,12),packets=rtcp_u32(body,16),octets=rtcp_u32(body,20),reports=rtcp_reports(body,24,count) } else
+    if kind==201 && n>=4+count*24 then blank with { ssrc=rtcp_u32(body,0),reports=rtcp_reports(body,4,count) } else
+    if kind==202 then
+      ; Chunks: a source, then items (type, length, text) up to a zero, padded to four bytes.
+      (let ends=arr(c in 0..(if count>0 then count else 0)) loop(i=0,at=0) while i<=c && at<n next(i+1,
+          let stop=loop(p=at+4) while p<n && str_byte(body,p)!=0 next(p+2+str_byte(body,p+1)) yield p in (stop+4)/4*4) yield at in
+       let first=loop(p=4,name="") while p<n && str_byte(body,p)!=0 && len(name)==0 next(p+2+str_byte(body,p+1),if str_byte(body,p)==1 then str_slice(body,p+2,p+2+str_byte(body,p+1)) else name) yield name in
+       blank with { sources=arr(c in 0..len(ends)) rtcp_u32(body,if c==0 then 0 else (if c-1>=0 && c-1<len(ends) then ends[c-1] else 0)),text=if count>0 then first else "" }) else
+    if kind==203 && n>=count*4 then blank with { sources=rtcp_sources(body,0,count),text=if n>count*4 then str_slice(body,count*4+1,count*4+1+str_byte(body,count*4)) else "" } else
+    if kind==205 && count==1 && n>=8 then (let total=rtcp_nack_count(body) in blank with { ssrc=rtcp_u32(body,0),media=rtcp_u32(body,4),numbers=arr(k in 0..(if total>0 then total else 0)) rtcp_nack_at(body,k) }) else
+    if kind==206 && count==1 && n>=8 then blank with { ssrc=rtcp_u32(body,0),media=rtcp_u32(body,4) } else
+    if kind==206 && count==4 && n>=16 then blank with { ssrc=rtcp_u32(body,0),media=rtcp_u32(body,8),numbers=arr(i in 0..1) str_byte(body,12) } else
+    if kind==206 && count==15 && n>=16 && str_equal(str_slice(body,8,12),"REMB") && n>=16+str_byte(body,12)*4 then
+      blank with { ssrc=rtcp_u32(body,0),bitrate=shift_left(bit_and(rtcp_u32(body,12),262143),bit_and(shift_right(str_byte(body,13),2),63)),sources=rtcp_sources(body,16,str_byte(body,12)) } else
+    blank with { body=body }
+; A datagram of one or more packets.
+fn rtcp_parse(bytes:Arr u8 n) -> RtcpCompound
+  = loop(at=0,packets=vec_empty::<RtcpPacket>(),error="") while len(error)==0 && at<n && vec_len(packets)<64 next(
+      at+4+rtcp_u16(bytes,at+2)*4,
+      let size=4+rtcp_u16(bytes,at+2)*4 in let padded=bit_and(str_byte(bytes,at),32)!=0 in let trim=if padded && at+size<=n then str_byte(bytes,at+size-1) else 0 in
+        if at+4>n || bit_and(str_byte(bytes,at),192)!=128 || at+size>n || trim>size-4 then packets else vec_push(packets,rtcp_read(str_byte(bytes,at+1),bit_and(str_byte(bytes,at),31),str_slice(bytes,at+4,at+size-trim))),
+      let size=4+rtcp_u16(bytes,at+2)*4 in if at+4>n then "packet is cut short" else if bit_and(str_byte(bytes,at),192)!=128 then "not RTCP version 2" else if at+size>n then "packet is longer than the datagram" else
+        if bit_and(str_byte(bytes,at),32)!=0 && str_byte(bytes,at+size-1)>size-4 then "padding is longer than the packet" else "") yield
+      RtcpCompound { ok=len(error)==0 && at==n && n>0,error=if n==0 then "empty datagram" else if len(error)==0 && at!=n then "over 64 packets" else error,packets=packets }
+fn rtcp_count(compound:RtcpCompound) -> i64 = vec_len(compound.packets)
+fn rtcp_packet(compound:RtcpCompound,i:i64) -> RtcpPacket = match vec_get(compound.packets,i) { None => rtcp_blank(0,0),Some(p) => p }
+fn rtcp_report_of(packet:RtcpPacket,i:i64) -> RtcpReport = let reports=packet.reports in if i>=0 && i<len(reports) then reports[i] else RtcpReport { ssrc=0,fraction=0,lost=0,highest=0,jitter=0,last=0,delay=0 }
+fn rtcp_number(borrow numbers:Arr i64 n,i:i64) -> i64 = if i>=0 && i<n then numbers[i] else 0-1
+private fn rtcp_packet_bytes(kind:i64,count:i64,body:Arr u8 n) -> Arr u8 _
+  = let pad=(4-n%4)%4 in concat(rtcp_word(128+bit_and(count,31),1),rtcp_word(kind,1),rtcp_word((n+pad)/4,2),body,arr(i in 0..pad) u8(0))
+private fn rtcp_report_bytes(r:RtcpReport) -> Arr u8 _
+  = concat(rtcp_word(r.ssrc,4),rtcp_word(r.fraction,1),rtcp_word(bit_and(r.lost,16777215),3),rtcp_word(r.highest,4),rtcp_word(r.jitter,4),rtcp_word(r.last,4),rtcp_word(r.delay,4))
+private fn rtcp_reports_bytes(reports:Arr RtcpReport n) -> Arr u8 _
+  = let count=if n>31 then 31 else n in arr(i in 0..(count*24)) let one=rtcp_report_bytes(rtcp_one(reports,i/24)) in u8(bit_and(str_byte(one,i%24),255))
+private fn rtcp_one(borrow reports:Arr RtcpReport n,i:i64) -> RtcpReport = if i>=0 && i<n then reports[i] else RtcpReport { ssrc=0,fraction=0,lost=0,highest=0,jitter=0,last=0,delay=0 }
+fn rtcp_no_report() -> Arr RtcpReport _ = rtcp_no_reports()
+fn rtcp_one_report(report:RtcpReport) -> Arr RtcpReport _ = arr(i in 0..1) report
+; At most 31 reports go in one packet.
+fn rtcp_sender_report(ssrc:i64,ntp_seconds:i64,ntp_fraction:i64,rtp_time:i64,packets:i64,octets:i64,reports:Arr RtcpReport n) -> Arr u8 _
+  = rtcp_packet_bytes(200,if n>31 then 31 else n,concat(rtcp_word(ssrc,4),rtcp_word(ntp_seconds,4),rtcp_word(ntp_fraction,4),rtcp_word(rtp_time,4),rtcp_word(packets,4),rtcp_word(octets,4),rtcp_reports_bytes(reports)))
+fn rtcp_receiver_report(ssrc:i64,reports:Arr RtcpReport n) -> Arr u8 _ = rtcp_packet_bytes(201,if n>31 then 31 else n,concat(rtcp_word(ssrc,4),rtcp_reports_bytes(reports)))
+; The source description every compound packet carries: one source and its CNAME (up to 255 bytes).
+fn rtcp_description(ssrc:i64,name:Arr u8 n) -> Arr u8 _
+  = let text=str_slice(name,0,if n>255 then 255 else n) in rtcp_packet_bytes(202,1,concat(rtcp_word(ssrc,4),"\x01",rtcp_word(len(text),1),text,"\x00"))
+fn rtcp_goodbye(ssrc:i64,reason:Arr u8 n) -> Arr u8 _
+  = let text=str_slice(reason,0,if n>255 then 255 else n) in rtcp_packet_bytes(203,1,concat(rtcp_word(ssrc,4),if len(text)>0 then concat(rtcp_word(len(text),1),text) else ""))
+; The first sequence number of entry e (times 65536) plus the mask of those up to sixteen after it. lost: ascending (wrapping at 65536).
+private fn rtcp_nack_last(borrow lost:Arr i64 n,e:i64) -> i64
+  = loop(i=0,entry=0-1,first=0,kept=0,mask=0) while i<n && entry<=e next(i+1,
+      let gap=(rtcp_number(lost,i)-first+65536)%65536 in if entry<0 || gap>16 then entry+1 else entry,
+      let gap=(rtcp_number(lost,i)-first+65536)%65536 in if entry<0 || gap>16 then rtcp_number(lost,i)%65536 else first,
+      let gap=(rtcp_number(lost,i)-first+65536)%65536 in if (entry<0 || gap>16) && entry+1==e then rtcp_number(lost,i)%65536 else kept,
+      let gap=(rtcp_number(lost,i)-first+65536)%65536 in if entry<0 || gap>16 then (if entry+1==e then 0 else mask) else if gap==0 || entry!=e then mask else bit_or(mask,shift_left(1,gap-1))) yield kept*65536+mask
+private fn rtcp_nack_entries(borrow lost:Arr i64 n) -> i64
+  = loop(i=0,entries=0,first=0) while i<n next(i+1,let gap=(rtcp_number(lost,i)-first+65536)%65536 in if entries==0 || gap>16 then entries+1 else entries,
+      let gap=(rtcp_number(lost,i)-first+65536)%65536 in if entries==0 || gap>16 then rtcp_number(lost,i)%65536 else first) yield entries
+; Asks the sender of media for those sequence numbers again. lost: ascending.
+fn rtcp_nack(sender:i64,media:i64,lost:Arr i64 n) -> Arr u8 _
+  = let entries=rtcp_nack_entries(lost) in
+    rtcp_packet_bytes(205,1,concat(rtcp_word(sender,4),rtcp_word(media,4),arr(i in 0..(if entries>0 then entries*4 else 0)) let v=rtcp_nack_last(lost,i/4) in u8(bit_and(shift_right(v,(3-i%4)*8),255))))
+fn rtcp_picture_loss(sender:i64,media:i64) -> Arr u8 _ = rtcp_packet_bytes(206,1,concat(rtcp_word(sender,4),rtcp_word(media,4)))
+fn rtcp_full_intra_request(sender:i64,media:i64,sequence:i64) -> Arr u8 _ = rtcp_packet_bytes(206,4,concat(rtcp_word(sender,4),rtcp_word(0,4),rtcp_word(media,4),rtcp_word(sequence,1),"\x00\x00\x00"))
+; The receiver's estimate of the bitrate it can take, in bits per second, for those sources.
+fn rtcp_remb(sender:i64,bitrate:i64,sources:Arr i64 n) -> Arr u8 _
+  = let rate=if bitrate<0 then 0 else bitrate in let exponent=loop(e=0) while e<63 && shift_right(rate,e)>=262144 next(e+1) yield e in let count=if n>255 then 255 else n in
+    rtcp_packet_bytes(206,15,concat(rtcp_word(sender,4),rtcp_word(0,4),"REMB",rtcp_word(count,1),rtcp_word(bit_or(shift_left(exponent,18),shift_right(rate,exponent)),3),arr(i in 0..(count*4)) u8(bit_and(shift_right(rtcp_number(sources,i/4),(3-i%4)*8),255))))
+; What a receiver keeps about one source to fill its report block (RFC 3550 6.4.1 and appendix A).
+type RtcpReceiver = { started:bool,ssrc:i64,base:i64,highest:i64,cycles:i64,received:i64,expected_before:i64,received_before:i64,transit:i64,jitter:i64,heard:i64,heard_at:i64 }
+type RtcpReported = { state:RtcpReceiver,report:RtcpReport }
+fn rtcp_receiver(ssrc:i64) -> RtcpReceiver = RtcpReceiver { started=false,ssrc=ssrc,base=0,highest=0,cycles=0,received=0,expected_before=0,received_before=0,transit=0,jitter=0,heard=0,heard_at=0 }
+private fn rtcp_signed32(value:i64) -> i64 = let low=bit_and(value,4294967295) in if low>=2147483648 then low-4294967296 else low
+; An RTP packet came from the source. arrival: when, in the units of the RTP timestamp (for 8 kHz audio, milliseconds times 8).
+fn rtcp_received(state:RtcpReceiver,sequence:i64,timestamp:i64,arrival:i64) -> RtcpReceiver
+  = let transit=arrival-timestamp in
+    if !state.started then state with { started=true,base=sequence,highest=sequence,received=1,transit=transit } else
+    let ahead=(sequence-state.highest+65536)%65536 in let d=rtcp_signed32(transit-state.transit) in
+    let moved=state with { received=state.received+1,transit=transit,jitter=state.jitter+(if d<0 then 0-d else d)-shift_right(state.jitter+8,4) } in
+    if ahead==0 || ahead>=32768 then moved else moved with { highest=sequence,cycles=if sequence<state.highest then state.cycles+65536 else state.cycles }
+; A sender report came from the source at now (milliseconds on any steady clock).
+fn rtcp_heard(state:RtcpReceiver,report:RtcpPacket,now:i64) -> RtcpReceiver
+  = if report.kind!=200 || report.ssrc!=state.ssrc then state else state with { heard=bit_and(report.ntp_seconds,65535)*65536+shift_right(report.ntp_fraction,16),heard_at=now }
+; The report block for the interval since the last one.
+fn rtcp_report(state:RtcpReceiver,now:i64) -> RtcpReported
+  = let extended=state.cycles+state.highest in let expected=if state.started then extended-state.base+1 else 0 in let lost=expected-state.received in
+    let expected_now=expected-state.expected_before in let lost_now=expected_now-(state.received-state.received_before) in
+    RtcpReported { state=state with { expected_before=expected,received_before=state.received },
+      report=RtcpReport { ssrc=state.ssrc,fraction=if expected_now<=0 || lost_now<=0 then 0 else (if lost_now*256/expected_now>255 then 255 else lost_now*256/expected_now),
+        lost=if lost>8388607 then 8388607 else if lost<0-8388608 then 0-8388608 else lost,highest=extended,jitter=shift_right(state.jitter,4),last=state.heard,
+        delay=if state.heard==0 then 0 else (now-state.heard_at)*65536/1000 } }
+; The round trip in milliseconds from a report block about us: now as NTP seconds and fraction. -1 when the block has no sender report to measure from.
+fn rtcp_round_trip(report:RtcpReport,ntp_seconds:i64,ntp_fraction:i64) -> i64
+  = if report.last==0 then 0-1 else let middle=bit_and(ntp_seconds,65535)*65536+shift_right(ntp_fraction,16) in
+    let units=bit_and(middle-report.last-report.delay,4294967295) in if units>=2147483648 then 0 else units*1000/65536

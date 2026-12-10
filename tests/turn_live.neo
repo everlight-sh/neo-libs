@@ -1,0 +1,40 @@
+import "pkg:turn" as turn
+import "std:datagram"
+import "std:reactor"
+import "std:random"
+import "std:io"
+import "std:strings"
+; turn_live PORT [PASSWORD]: allocates a relayed address on the TURN server at 127.0.0.1:PORT
+; and exchanges data with a peer socket through it, by indications and by a channel.
+private effect(net,time,process) fn ask(socket:Datagram,cancellation:Cancellation,port:i64,request:Arr u8 n) -> Arr u8 _
+  = let sent=datagram_try_send(socket,"127.0.0.1",port,request) in let got=datagram_receive(socket,65507,deadline_after(2000).value,cancellation) in if got.ok then got.bytes else ""
+private effect(net,time,process) fn hear(socket:Datagram,cancellation:Cancellation) -> DatagramRead = datagram_receive(socket,65507,deadline_after(2000).value,cancellation)
+private effect(process) fn id() -> Arr u8 _ = random_bytes(12).value
+effect(fs,net,env,time,process) fn main() -> unit
+  = let port=int_parse(cli_arg(1).value).value in let password=if cli_arg(2).present then cli_arg(2).value else "secret" in
+    using socket=udp_bind_ipv4("127.0.0.1",0) in using peer=udp_bind_ipv4("127.0.0.1",0) in using cancellation=new_cancellation() in
+    let peer_port=datagram_local_port(peer).value in
+    let first=id() in let refused=turn::turn_allocated(ask(socket,cancellation,port,turn::turn_allocate(first,600)),"",first) in let out=print_out(concat("first ",int_text(refused.error),"\n")) in
+    let again=id() in let unsigned=ask(socket,cancellation,port,turn::turn_allocate(again,600)) in let auth=turn::turn_auth(unsigned,"neo",password) in
+    if !auth.ok then let out=print_out("no realm or nonce\n") in noop() else
+    let t=id() in let allocation=turn::turn_allocated(ask(socket,cancellation,port,turn::turn_allocate_with(auth,t,600)),auth.key,t) in
+    let out=print_out(concat("allocated ",if allocation.ok then "ok" else concat("error ",int_text(allocation.error))," relay ",allocation.relayed_host," mapped ",allocation.mapped_host,
+      if allocation.mapped_port==datagram_local_port(socket).value then " own port" else " other port"," lifetime ",int_text(allocation.lifetime),"\n")) in
+    if !allocation.ok then noop() else
+    let t=id() in let permitted=turn::turn_permitted(ask(socket,cancellation,port,turn::turn_permit(auth,t,"127.0.0.1")),auth.key,t) in let out=print_out(concat("permit ",if permitted.ok then "ok" else int_text(permitted.error),"\n")) in
+    ; To the peer through the relay, and back.
+    let sent=datagram_try_send(socket,"127.0.0.1",port,turn::turn_send(id(),"127.0.0.1",peer_port,"to the peer")) in let at_peer=hear(peer,cancellation) in
+    let out=print_out(concat("peer got [",at_peer.bytes,"] from the relay ",if at_peer.port==allocation.relayed_port then "yes" else "no","\n")) in
+    let sent=datagram_try_send(peer,allocation.relayed_host,allocation.relayed_port,"to the client") in let back=turn::turn_received(hear(socket,cancellation).bytes) in
+    let out=print_out(concat("client got [",back.data,"] channel ",int_text(back.channel)," from ",back.host,if back.port==peer_port then " peer port" else " other port","\n")) in
+    let t=id() in let bound=turn::turn_bound(ask(socket,cancellation,port,turn::turn_bind(auth,t,16385,"127.0.0.1",peer_port)),auth.key,t) in let out=print_out(concat("bind ",if bound.ok then "ok" else int_text(bound.error),"\n")) in
+    let sent=datagram_try_send(socket,"127.0.0.1",port,turn::turn_channel_data(16385,"by channel")) in let at_peer=hear(peer,cancellation) in let out=print_out(concat("peer got [",at_peer.bytes,"]\n")) in
+    let sent=datagram_try_send(peer,allocation.relayed_host,allocation.relayed_port,"channel back") in let back=turn::turn_received(hear(socket,cancellation).bytes) in
+    let out=print_out(concat("client got [",back.data,"] channel ",int_text(back.channel),"\n")) in
+    ; A wrong transaction or a changed byte is not the server's answer.
+    let t=id() in let answer=ask(socket,cancellation,port,turn::turn_refresh(auth,t,300)) in let kept=turn::turn_refreshed(answer,auth.key,t) in
+    let changed=arr(i in 0..len(answer)) if i==len(answer)-1 then u8(bit_xor(i64(answer[i]),1)) else answer[i] in
+    let out=print_out(concat("refresh ",if kept.ok then "ok" else int_text(kept.error)," lifetime ",int_text(kept.lifetime)," other transaction ",int_text(turn::turn_refreshed(answer,auth.key,id()).error),
+      " changed ",int_text(turn::turn_refreshed(changed,auth.key,t).error),"\n")) in
+    let t=id() in let gone=turn::turn_refreshed(ask(socket,cancellation,port,turn::turn_refresh(auth,t,0)),auth.key,t) in let out=print_out(concat("release ",if gone.ok then "ok" else int_text(gone.error)," lifetime ",int_text(gone.lifetime),"\n")) in
+    let t=id() in let after=turn::turn_permitted(ask(socket,cancellation,port,turn::turn_permit(auth,t,"127.0.0.1")),auth.key,t) in let out=print_out(concat("permit after release ",int_text(after.error),"\n")) in noop()

@@ -1,0 +1,214 @@
+import "std:strings"
+import "std:errors"
+; SIP messages (RFC 3261): read, build and write requests and responses, with
+; their addresses, Via and CSeq headers. Text in, text out; no I/O.
+; A message is at most 64 KiB with at most 256 header lines.
+type SipHeader = { name:Arr u8 _, value:Arr u8 _ }
+; request: method and uri are set. Response: status and reason are set.
+type SipMessage = { request:bool, method:Arr u8 _, uri:Arr u8 _, status:i64, reason:Arr u8 _, headers:Arr SipHeader _, body:Arr u8 _ }
+type SipResult = { ok:bool, error:Error, value:SipMessage, used:i64 }
+type SipFound = { present:bool, value:Arr u8 _ }
+; sip:user@host:port;parameters?headers. port 0: none given. parameters keep their leading ";".
+type SipUri = { ok:bool, scheme:Arr u8 _, user:Arr u8 _, host:Arr u8 _, port:i64, parameters:Arr u8 _, headers:Arr u8 _ }
+; A From, To, Contact, Route or Record-Route value: "Display" <uri>;parameters.
+type SipAddress = { display:Arr u8 _, uri:Arr u8 _, parameters:Arr u8 _ }
+type SipVia = { ok:bool, transport:Arr u8 _, host:Arr u8 _, port:i64, parameters:Arr u8 _ }
+type SipCseq = { ok:bool, number:i64, method:Arr u8 _ }
+; Where a stream (TCP, TLS) message ends: complete with used bytes, or more is needed, or it cannot be one.
+type SipFrame = { complete:bool, bad:bool, used:i64 }
+fn sip_byte(borrow text:Arr u8 n,i:i64) -> i64 = if i>=0 && i<n then i64(text[i]) else 0-1
+fn sip_text_at(borrow lines:Arr Arr u8 _ _,i:i64) -> Arr u8 _ = if i>=0 && i<len(lines) then lines[i] else ""
+fn sip_header_at(borrow headers:Arr SipHeader _,i:i64) -> SipHeader = if i>=0 && i<len(headers) then headers[i] else SipHeader { name="",value="" }
+fn sip_lower(text:Arr u8 n) -> Arr u8 _ = arr(i in 0..n) if text[i]>='A' && text[i]<='Z' then u8(i64(text[i])+32) else text[i]
+fn sip_same(a:Arr u8 n,b:Arr u8 m) -> bool = n==m && str_equal(sip_lower(a),sip_lower(b))
+fn sip_no_headers() -> Arr SipHeader _ = arr(i in 0..0) SipHeader { name="",value="" }
+fn sip_empty() -> SipMessage = SipMessage { request=true,method="",uri="",status=0,reason="",headers=sip_no_headers(),body="" }
+private fn sip_fail(message:Arr u8 n,position:i64) -> SipResult = SipResult { ok=false,error=Error { code=22,message=message,position=position },value=sip_empty(),used=0 }
+; The index of c at or after from, or the length.
+fn sip_find(borrow text:Arr u8 n,c:i64,from:i64) -> i64 = loop(i=(if from<0 then 0 else from)) while i<n && sip_byte(text,i)!=c next(i+1) yield i
+private fn sip_space(c:i64) -> bool = c==32 || c==9
+fn sip_trim(text:Arr u8 n) -> Arr u8 _
+  = let from=loop(i=0) while i<n && sip_space(sip_byte(text,i)) next(i+1) yield i in
+    let to=loop(i=n) while i>from && sip_space(sip_byte(text,i-1)) next(i-1) yield i in str_slice(text,from,to)
+; The full name of a compact header name; other names are returned as given.
+fn sip_header_name(name:Arr u8 n) -> Arr u8 _
+  = if n!=1 then name else let c=sip_byte(sip_lower(name),0) in
+    if c==118 then "Via" else if c==102 then "From" else if c==116 then "To" else if c==105 then "Call-ID" else if c==109 then "Contact"
+    else if c==108 then "Content-Length" else if c==99 then "Content-Type" else if c==107 then "Supported" else if c==115 then "Subject"
+    else if c==101 then "Content-Encoding" else if c==111 then "Event" else if c==114 then "Refer-To" else if c==98 then "Referred-By" else if c==120 then "Session-Expires" else name
+; The end of the header block: the index after the empty line, or -1.
+private fn sip_head_end(borrow text:Arr u8 n) -> i64
+  = loop(i=0,found=0-1) while found<0 && i<n
+      next(i+1,if sip_byte(text,i)==10 && sip_byte(text,i+1)==10 then i+2 else if sip_byte(text,i)==10 && sip_byte(text,i+1)==13 && sip_byte(text,i+2)==10 then i+3 else found) yield found
+; Line k of the head (lines end with LF; a CR before it is dropped): its start, or -1 past the end.
+private fn sip_line_start(borrow text:Arr u8 n,head:i64,k:i64) -> i64
+  = loop(i=0,line=0,start=0) while line<k && i<head next(i+1,if sip_byte(text,i)==10 then line+1 else line,if sip_byte(text,i)==10 then i+1 else start) yield (if line==k then start else 0-1)
+private fn sip_line_stop(borrow text:Arr u8 n,start:i64) -> i64 = let stop=sip_find(text,10,start) in if stop>start && sip_byte(text,stop-1)==13 then stop-1 else stop
+; Continuation lines (starting with a space or tab) belong to the header line before them.
+private fn sip_is_continuation(borrow text:Arr u8 n,start:i64) -> bool = sip_space(sip_byte(text,start))
+private fn sip_header_of(borrow text:Arr u8 n,head:i64,line:i64) -> SipHeader
+  = let start=sip_line_start(text,head,line) in let stop=sip_line_stop(text,start) in let colon=sip_find(text,58,start) in
+    if start<0 || colon>=stop then SipHeader { name="",value="" } else
+    let first=sip_trim(str_slice(text,colon+1,stop)) in
+    let folded=loop(k=line+1,value=first,going=true) while going
+      next(k+1,let s=sip_line_start(text,head,k) in if s>=0 && s<head && sip_is_continuation(text,s) then concat(value," ",sip_trim(str_slice(text,s,sip_line_stop(text,s)))) else value,
+        let s=sip_line_start(text,head,k) in s>=0 && s<head && sip_is_continuation(text,s)) yield value in
+    SipHeader { name=sip_header_name(sip_trim(str_slice(text,start,colon))),value=folded }
+private fn sip_digits(text:Arr u8 n) -> bool = n>0 && n<=9 && loop(i=0,good=true) while good && i<n next(i+1,sip_byte(text,i)>=48 && sip_byte(text,i)<=57) yield good
+; The first header of that name (compact and full names are the same; case ignored).
+fn sip_header(message:SipMessage,name:Arr u8 n) -> SipFound
+  = let headers=message.headers in let wanted=sip_header_name(name) in
+    loop(i=0,found=SipFound { present=false,value="" }) while !found.present && i<len(headers)
+      next(i+1,let h=sip_header_at(headers,i) in if sip_same(h.name,wanted) then SipFound { present=true,value=h.value } else found) yield found
+; The parts of a header value separated by commas that are outside quotes and angle brackets.
+fn sip_list(value:Arr u8 n) -> Arr Arr u8 _ _
+  = let ends=loop(i=0,quoted=false,angle=false,count=0) while i<n
+      next(i+1,if sip_byte(value,i)==34 && sip_byte(value,i-1)!=92 then !quoted else quoted,if quoted then angle else if sip_byte(value,i)==60 then true else if sip_byte(value,i)==62 then false else angle,
+        if !quoted && !angle && sip_byte(value,i)==44 then count+1 else count) yield (if n==0 then 0 else count+1) in
+    arr(k in 0..(if ends>0 then ends else 0))
+      let span=loop(i=0,quoted=false,angle=false,seen=0,start=0,stop=0-1) while stop<0 && i<=n
+        next(i+1,if sip_byte(value,i)==34 && sip_byte(value,i-1)!=92 then !quoted else quoted,if quoted then angle else if sip_byte(value,i)==60 then true else if sip_byte(value,i)==62 then false else angle,
+          if i<n && !quoted && !angle && sip_byte(value,i)==44 then seen+1 else seen,
+          if i<n && !quoted && !angle && sip_byte(value,i)==44 && seen<k then i+1 else start,
+          if (i==n || (!quoted && !angle && sip_byte(value,i)==44)) && seen==k then i else stop) yield str_slice(value,start,if stop<0 then n else stop) in sip_trim(span)
+; Every value of the headers of that name, top to bottom, with comma lists split.
+fn sip_headers(message:SipMessage,name:Arr u8 n) -> Arr Arr u8 _ _
+  = let headers=message.headers in let wanted=sip_header_name(name) in
+    let joined=loop(i=0,out="") while i<len(headers) next(i+1,let h=sip_header_at(headers,i) in if sip_same(h.name,wanted) then (if len(out)==0 then h.value else concat(out,",",h.value)) else out) yield out in sip_list(joined)
+fn sip_parse(text:Arr u8 n) -> SipResult = sip_read(text,true)
+; whole: the body must be there in full. Otherwise only the head is read and the body is left empty.
+private fn sip_read(text:Arr u8 n,whole:bool) -> SipResult
+  = if n>65536 then sip_fail("message is over 64 KiB",n) else
+    let head=sip_head_end(text) in if head<0 then sip_fail("message has no end of headers",n) else
+    let stop=sip_line_stop(text,0) in let first=str_slice(text,0,stop) in let a=sip_find(first,32,0) in let b=sip_find(first,32,a+1) in
+    if a>=len(first) || b>=len(first) then sip_fail("start line needs three parts",0) else
+    let one=str_slice(first,0,a) in let two=str_slice(first,a+1,b) in let three=str_slice(first,b+1,len(first)) in
+    let response=str_equal(one,"SIP/2.0") in
+    if !response && !str_equal(three,"SIP/2.0") then sip_fail("not SIP/2.0",0) else
+    if response && (len(two)!=3 || !sip_digits(two)) then sip_fail("status is not three digits",a+1) else
+    if !response && (len(one)==0 || len(two)==0) then sip_fail("request needs a method and a URI",0) else
+    let lines=loop(i=0,count=0) while i<head next(i+1,if sip_byte(text,i)==10 then count+1 else count) yield count-2 in
+    if lines>256 then sip_fail("message has over 256 header lines",lines) else
+    let count=loop(k=1,count=0) while k<=lines next(k+1,if sip_is_continuation(text,sip_line_start(text,head,k)) then count else count+1) yield count in
+    let headers=arr(j in 0..(if count>0 then count else 0)) sip_header_of(text,head,loop(k=1,seen=0,found=0-1) while found<0 && k<=lines
+      next(k+1,if sip_is_continuation(text,sip_line_start(text,head,k)) then seen else seen+1,if !sip_is_continuation(text,sip_line_start(text,head,k)) && seen==j then k else found) yield found) in
+    let nameless=loop(i=0,bad=0-1) while bad<0 && i<len(headers) next(i+1,if len(sip_header_at(headers,i).name)==0 then i else bad) yield bad in
+    if nameless>=0 then sip_fail("header line has no name",nameless) else
+    let status=int_parse(two) in
+    let message=SipMessage { request= !response,method=if response then "" else one,uri=if response then "" else two,status=if response && status.ok then status.value else 0,reason=if response then three else "",headers=headers,body="" } in
+    let declared=sip_header(message,"Content-Length") in let length=int_parse(sip_trim(declared.value)) in
+    if declared.present && (!sip_digits(sip_trim(declared.value)) || !length.ok) then sip_fail("Content-Length is not a number",head) else
+    let size=if !whole then 0 else if declared.present then length.value else n-head in
+    if size<0 || head+size>n then sip_fail("body is shorter than Content-Length",head) else
+    SipResult { ok=true,error=no_error(),value=message with { body=str_slice(text,head,head+size) },used=head+size }
+; For a byte stream: whether the buffer starts with a whole message. Stray CR LF between messages (keep-alives) count as used bytes of an empty frame.
+fn sip_frame(buffer:Arr u8 n) -> SipFrame
+  = let blank=loop(i=0) while i<n && (sip_byte(buffer,i)==13 || sip_byte(buffer,i)==10) next(i+1) yield i in
+    if blank>0 then SipFrame { complete=true,bad=false,used=blank } else
+    let head=sip_head_end(buffer) in if head<0 then SipFrame { complete=false,bad=n>65536,used=0 } else
+    let parsed=sip_read(str_slice(buffer,0,head),false) in
+    if !parsed.ok then SipFrame { complete=false,bad=true,used=0 } else
+    let declared=sip_header(parsed.value,"Content-Length") in let length=int_parse(sip_trim(declared.value)) in
+    let size=if declared.present && length.ok then length.value else 0 in
+    if size<0 || head+size>65536 then SipFrame { complete=false,bad=true,used=0 } else SipFrame { complete=head+size<=n,bad=false,used=if head+size<=n then head+size else 0 }
+; The message as bytes. Content-Length is written from the body; one given in the headers is ignored.
+fn sip_text(message:SipMessage) -> Arr u8 _
+  = let headers=message.headers in
+    concat(if message.request then concat(message.method," ",message.uri," SIP/2.0\r\n") else concat("SIP/2.0 ",int_text(message.status)," ",message.reason,"\r\n"),
+      loop(i=0,out="") while i<len(headers) next(i+1,let h=sip_header_at(headers,i) in if sip_same(h.name,"Content-Length") then out else concat(out,h.name,": ",h.value,"\r\n")) yield out,
+      "Content-Length: ",int_text(len(message.body)),"\r\n\r\n",message.body)
+fn sip_with_header(message:SipMessage,name:Arr u8 a,value:Arr u8 b) -> SipMessage
+  = let headers=message.headers in message with { headers=arr(i in 0..(len(headers)+1)) if i<len(headers) then sip_header_at(headers,i) else SipHeader { name=name,value=value } }
+; The header goes above the others: where a proxy or agent adds its Via.
+fn sip_with_header_first(message:SipMessage,name:Arr u8 a,value:Arr u8 b) -> SipMessage
+  = let headers=message.headers in message with { headers=arr(i in 0..(len(headers)+1)) if i==0 then SipHeader { name=name,value=value } else sip_header_at(headers,i-1) }
+fn sip_without_header(message:SipMessage,name:Arr u8 a) -> SipMessage
+  = let headers=message.headers in let wanted=sip_header_name(name) in
+    let kept=loop(i=0,count=0) while i<len(headers) next(i+1,if sip_same(sip_header_at(headers,i).name,wanted) then count else count+1) yield count in
+    message with { headers=arr(k in 0..(if kept>0 then kept else 0)) loop(i=0,seen=0,value=SipHeader { name="",value="" }) while seen<=k && i<len(headers)
+      next(i+1,if sip_same(sip_header_at(headers,i).name,wanted) then seen else seen+1,if !sip_same(sip_header_at(headers,i).name,wanted) && seen==k then sip_header_at(headers,i) else value) yield value }
+fn sip_set_header(message:SipMessage,name:Arr u8 a,value:Arr u8 b) -> SipMessage = sip_with_header(sip_without_header(message,name),name,value)
+; The value of ;name=value in a parameter text (";a=1;b"), case ignored. A parameter without a value is present with "".
+fn sip_parameter(parameters:Arr u8 n,name:Arr u8 m) -> SipFound
+  = loop(i=0,found=SipFound { present=false,value="" }) while !found.present && i<n
+      next(sip_find(parameters,59,i+1),
+        if sip_byte(parameters,i)!=59 then found else
+        let stop=sip_find(parameters,59,i+1) in let part=sip_trim(str_slice(parameters,i+1,stop)) in let equals=sip_find(part,61,0) in
+        if sip_same(sip_trim(str_slice(part,0,equals)),name) then SipFound { present=true,value=if equals<len(part) then sip_trim(str_slice(part,equals+1,len(part))) else "" } else found) yield found
+fn sip_uri(text:Arr u8 n) -> SipUri
+  = let bad=SipUri { ok=false,scheme="",user="",host="",port=0,parameters="",headers="" } in
+    let colon=sip_find(text,58,0) in let scheme=sip_lower(str_slice(text,0,colon)) in
+    if colon>=n || (!str_equal(scheme,"sip") && !str_equal(scheme,"sips") && !str_equal(scheme,"tel")) then bad else
+    let rest=str_slice(text,colon+1,n) in let question=sip_find(rest,63,0) in let headers=if question<len(rest) then str_slice(rest,question+1,len(rest)) else "" in
+    let rest=str_slice(rest,0,question) in let at=sip_find(rest,64,0) in
+    let user=if at<len(rest) then str_slice(rest,0,at) else "" in let rest=if at<len(rest) then str_slice(rest,at+1,len(rest)) else rest in
+    let semicolon=sip_find(rest,59,0) in let parameters=str_slice(rest,semicolon,len(rest)) in let hostport=str_slice(rest,0,semicolon) in
+    ; An IPv6 reference keeps its brackets; the port follows the closing one.
+    let close=if sip_byte(hostport,0)==91 then sip_find(hostport,93,0) else 0-1 in
+    let split=if close>=0 then sip_find(hostport,58,close) else sip_find(hostport,58,0) in
+    let host=str_slice(hostport,0,split) in let port=if split<len(hostport) then int_parse(str_slice(hostport,split+1,len(hostport))) else int_ok(0) in
+    if len(host)==0 || !port.ok || port.value<0 || port.value>65535 then bad else
+    let password=sip_find(user,58,0) in
+    SipUri { ok=true,scheme=scheme,user=str_slice(user,0,password),host=host,port=port.value,parameters=parameters,headers=headers }
+fn sip_uri_text(uri:SipUri) -> Arr u8 _
+  = concat(uri.scheme,":",uri.user,if len(uri.user)>0 then "@" else "",uri.host,if uri.port>0 then concat(":",int_text(uri.port)) else "",uri.parameters,if len(uri.headers)>0 then "?" else "",uri.headers)
+; A name-addr or addr-spec with its header parameters. Without angle brackets, parameters after the URI belong to the header.
+fn sip_address(value:Arr u8 n) -> SipAddress
+  = let open=loop(i=0,quoted=false,found=0-1) while found<0 && i<n next(i+1,if sip_byte(value,i)==34 && sip_byte(value,i-1)!=92 then !quoted else quoted,if !quoted && sip_byte(value,i)==60 then i else found) yield found in
+    if open<0 then let semicolon=sip_find(value,59,0) in SipAddress { display="",uri=sip_trim(str_slice(value,0,semicolon)),parameters=str_slice(value,semicolon,n) } else
+    let close=sip_find(value,62,open) in let display=sip_trim(str_slice(value,0,open)) in
+    let bare=if len(display)>=2 && sip_byte(display,0)==34 && sip_byte(display,len(display)-1)==34 then str_slice(display,1,len(display)-1) else display in
+    SipAddress { display=bare,uri=str_slice(value,open+1,close),parameters=sip_trim(str_slice(value,close+1,n)) }
+fn sip_address_text(address:SipAddress) -> Arr u8 _
+  = concat(if len(address.display)>0 then concat("\"",address.display,"\" ") else "","<",address.uri,">",address.parameters)
+; The tag of a From or To value, or "".
+fn sip_tag(value:Arr u8 n) -> Arr u8 _ = sip_parameter(sip_address(value).parameters,"tag").value
+; A From or To value with its tag set (replacing one that is there).
+fn sip_with_tag(value:Arr u8 n,tag:Arr u8 m) -> Arr u8 _
+  = let a=sip_address(value) in let p=a.parameters in
+    let kept=loop(i=0,out="") while i<len(p) next(sip_find(p,59,i+1),if sip_byte(p,i)!=59 then out else
+      let part=str_slice(p,i,sip_find(p,59,i+1)) in if sip_same(sip_trim(str_slice(part,1,sip_find(part,61,0))),"tag") then out else concat(out,part)) yield out in
+    concat(if len(a.display)>0 then concat("\"",a.display,"\" ") else "","<",a.uri,">",kept,";tag=",tag)
+; A Via value: SIP/2.0/UDP host:port;branch=...
+fn sip_via(value:Arr u8 n) -> SipVia
+  = let bad=SipVia { ok=false,transport="",host="",port=0,parameters="" } in
+    let semicolon=sip_find(value,59,0) in let front=str_slice(value,0,semicolon) in
+    ; Spaces are allowed around the two slashes of SIP/2.0/UDP.
+    let one=sip_find(front,47,0) in let two=sip_find(front,47,one+1) in
+    if two>=len(front) || !sip_same(sip_trim(str_slice(front,0,one)),"SIP") || !str_equal(sip_trim(str_slice(front,one+1,two)),"2.0") then bad else
+    let rest=sip_trim(str_slice(front,two+1,len(front))) in let space=loop(i=0) while i<len(rest) && !sip_space(sip_byte(rest,i)) next(i+1) yield i in
+    let sent=sip_trim(str_slice(rest,space,len(rest))) in if space==0 || len(sent)==0 then bad else
+    let close=if sip_byte(sent,0)==91 then sip_find(sent,93,0) else 0-1 in let split=if close>=0 then sip_find(sent,58,close) else sip_find(sent,58,0) in
+    let port=if split<len(sent) then int_parse(sip_trim(str_slice(sent,split+1,len(sent)))) else int_ok(0) in
+    if !port.ok then bad else SipVia { ok=true,transport=str_slice(rest,0,space),host=sip_trim(str_slice(sent,0,split)),port=port.value,parameters=str_slice(value,semicolon,n) }
+fn sip_via_text(transport:Arr u8 t,host:Arr u8 h,port:i64,branch:Arr u8 b) -> Arr u8 _
+  = concat("SIP/2.0/",transport," ",host,if port>0 then concat(":",int_text(port)) else "",";branch=",branch)
+fn sip_cseq(message:SipMessage) -> SipCseq
+  = let value=sip_trim(sip_header(message,"CSeq").value) in let space=loop(i=0) while i<len(value) && !sip_space(sip_byte(value,i)) next(i+1) yield i in
+    let number=int_parse(str_slice(value,0,space)) in let method=sip_trim(str_slice(value,space,len(value))) in
+    if !number.ok || !sip_digits(str_slice(value,0,space)) || len(method)==0 then SipCseq { ok=false,number=0,method="" } else SipCseq { ok=true,number=number.value,method=method }
+; A request with the headers every request needs. via is a whole Via value; from and to are whole header values (From carries its tag).
+fn sip_request(method:Arr u8 m,uri:Arr u8 u,via:Arr u8 v,from:Arr u8 f,to:Arr u8 t,call:Arr u8 c,cseq:i64) -> SipMessage
+  = SipMessage { request=true,method=method,uri=uri,status=0,reason="",body="",headers=arr(i in 0..6)
+      if i==0 then SipHeader { name="Via",value=via } else if i==1 then SipHeader { name="Max-Forwards",value="70" } else if i==2 then SipHeader { name="From",value=from }
+      else if i==3 then SipHeader { name="To",value=to } else if i==4 then SipHeader { name="Call-ID",value=call } else SipHeader { name="CSeq",value=concat(int_text(cseq)," ",method) } }
+fn sip_with_body(message:SipMessage,kind:Arr u8 k,body:Arr u8 b) -> SipMessage = sip_set_header(message,"Content-Type",kind) with { body=body }
+fn sip_reason(status:i64) -> Arr u8 _
+  = if status==100 then "Trying" else if status==180 then "Ringing" else if status==183 then "Session Progress" else if status==200 then "OK" else if status==202 then "Accepted"
+    else if status==301 then "Moved Permanently" else if status==302 then "Moved Temporarily" else if status==400 then "Bad Request" else if status==401 then "Unauthorized" else if status==403 then "Forbidden"
+    else if status==404 then "Not Found" else if status==405 then "Method Not Allowed" else if status==407 then "Proxy Authentication Required" else if status==408 then "Request Timeout"
+    else if status==415 then "Unsupported Media Type" else if status==480 then "Temporarily Unavailable" else if status==481 then "Call/Transaction Does Not Exist" else if status==482 then "Loop Detected"
+    else if status==486 then "Busy Here" else if status==487 then "Request Terminated" else if status==488 then "Not Acceptable Here" else if status==491 then "Request Pending"
+    else if status==500 then "Server Internal Error" else if status==501 then "Not Implemented" else if status==503 then "Service Unavailable" else if status==603 then "Decline"
+    else if status<200 then "Progress" else if status<300 then "OK" else if status<400 then "Redirect" else if status<500 then "Client Error" else if status<600 then "Server Error" else "Global Failure"
+; The response to a request (RFC 3261 8.2.6): its Via headers, From, To, Call-ID and CSeq, and for a 1xx (but 100)
+; or 2xx its Record-Route headers. tag is added to To when To has none and the status is not 100.
+fn sip_response(request:SipMessage,status:i64,tag:Arr u8 t) -> SipMessage
+  = let source=request.headers in let routes=status>100 && status<300 in
+    let wanted=loop(i=0,count=0) while i<len(source) next(i+1,let name=sip_header_at(source,i).name in
+      if sip_same(name,"Via") || sip_same(name,"From") || sip_same(name,"To") || sip_same(name,"Call-ID") || sip_same(name,"CSeq") || (routes && sip_same(name,"Record-Route")) then count+1 else count) yield count in
+    SipMessage { request=false,method="",uri="",status=status,reason=sip_reason(status),body="",headers=arr(k in 0..(if wanted>0 then wanted else 0))
+      let h=loop(i=0,seen=0,value=SipHeader { name="",value="" }) while seen<=k && i<len(source)
+        next(i+1,let name=sip_header_at(source,i).name in if sip_same(name,"Via") || sip_same(name,"From") || sip_same(name,"To") || sip_same(name,"Call-ID") || sip_same(name,"CSeq") || (routes && sip_same(name,"Record-Route")) then seen+1 else seen,
+          let name=sip_header_at(source,i).name in if (sip_same(name,"Via") || sip_same(name,"From") || sip_same(name,"To") || sip_same(name,"Call-ID") || sip_same(name,"CSeq") || (routes && sip_same(name,"Record-Route"))) && seen==k then sip_header_at(source,i) else value) yield value in
+      if sip_same(h.name,"To") && status!=100 && t>0 && len(sip_tag(h.value))==0 then SipHeader { name="To",value=sip_with_tag(h.value,tag) } else h }

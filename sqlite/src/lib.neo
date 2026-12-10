@@ -2,7 +2,7 @@ import "std:strings"
 import "std:json"
 import "std:numbers"
 
-; Reading SQLite database files: the file format, not the SQL language.
+; Reading and writing SQLite database files: the file format, not the SQL language.
 ;
 ;   let db=sqlite_open(fs_read("app.db").value) in
 ;   let table=sqlite_table(db,"users") in
@@ -23,7 +23,29 @@ import "std:numbers"
 ; values than the table has columns: the missing ones read as null (the
 ; column's DEFAULT is not applied).
 ;
-; Not here: writing; SQL queries; indexes (rows are found by rowid or by
+; Writing gives a new database value; sqlite_bytes is the file to save:
+;   let made=sqlite_create_table(sqlite_new(),"CREATE TABLE calls(id INTEGER PRIMARY KEY,who TEXT,seconds INTEGER)") in
+;   let added=sqlite_insert(made.db,"calls",values) in ... fs_write("app.db",sqlite_bytes(added.db))
+; sqlite_insert adds a row (rowid: the INTEGER PRIMARY KEY value when one is
+; given, else one more than the largest), sqlite_put writes the row at a
+; rowid whether or not it exists, sqlite_delete removes one. Several changes
+; to a table go in one sqlite_batch, applied by sqlite_apply. Values are made
+; with sqlite_null, sqlite_integer, sqlite_real, sqlite_string, sqlite_blob.
+;
+; Every write lays the whole file out again, compactly: the cost is the size
+; of the database, not of the change. That suits settings, state and logs of
+; a few megabytes, written in batches; for a busy or large database use a
+; server (the postgres package) or ZetaDB. Nothing here locks the file or
+; keeps a journal: save with a write to a temporary file and a rename, and
+; let one process write.
+;
+; Not written: a database that has an index (CREATE INDEX, UNIQUE, or a
+; PRIMARY KEY that is not one INTEGER column: those need index trees kept in
+; SQLite's own order), WITHOUT ROWID tables, WAL mode, reserved page bytes.
+; Constraints, defaults and triggers are not applied: the values given are
+; the values stored.
+;
+; Not here: SQL queries; indexes (rows are found by rowid or by
 ; scanning); WITHOUT ROWID tables; UTF-16 databases; the -wal file of a
 ; database in WAL mode (changes not yet checkpointed are not seen); views
 ; and triggers are listed in the schema but not run.
@@ -247,3 +269,181 @@ fn sqlite_json(borrow db:SqliteDb,borrow table:SqliteTable,limit:i64) -> JsonRes
     if !s.row.ok then failed with {error=s.row.error} else json_parse(concat(s.out,"]"))
 private fn sq_no_names() -> Arr Arr u8 _ _ = arr(i in 0..0) ""
 private fn sq_text_at(borrow names:Arr Arr u8 _ n,i:i64) -> Arr u8 _ = if i>=0 && i<n then str_slice(names[i],0,len(names[i])) else ""
+
+; ---- Writing ----
+; kind: 0 null, 1 integer, 2 float, 3 text, 4 blob.
+type SqliteValue = {kind:i64,integer:i64,real:f64,text:Arr u8 _}
+fn sqlite_null() -> SqliteValue = SqliteValue {kind=0,integer=0,real=0.0,text=""}
+fn sqlite_integer(value:i64) -> SqliteValue = SqliteValue {kind=1,integer=value,real=0.0,text=""}
+fn sqlite_real(value:f64) -> SqliteValue = SqliteValue {kind=2,integer=0,real=value,text=""}
+fn sqlite_string(text:Arr u8 n) -> SqliteValue = SqliteValue {kind=3,integer=0,real=0.0,text=text}
+fn sqlite_blob(bytes:Arr u8 n) -> SqliteValue = SqliteValue {kind=4,integer=0,real=0.0,text=bytes}
+; mode: 0 write at rowid, 1 insert at rowid (it must be free), 2 delete, 3 insert at the next rowid.
+type SqliteChange = {mode:i64,rowid:i64,payload:Arr u8 _}
+sealed type SqliteBatch = {ok:bool,error:Error,table:Arr u8 _,width:i64,key:i64,changes:Arr SqliteChange _}
+; rowid: the row the last insert or put wrote.
+type SqliteWrite = {ok:bool,error:Error,db:SqliteDb,rowid:i64}
+type SqBuild = {out:Arr u8 _,free:i64,cells:Arr u8 _,sizes:Arr i64 _,last:i64,kids:Arr i64 _,keys:Arr i64 _,room:i64}
+type SqCopy = {row:SqliteRow,b:SqBuild,prev:i64,started:bool,error:Arr u8 _,rowid:i64}
+type SqPass = {row:SqliteRow,b:SqBuild,entries:Arr Arr u8 _ _,error:Arr u8 _,rowid:i64}
+type SqLevel = {b:SqBuild,kids:Arr i64 _,keys:Arr i64 _}
+private fn sq_value_at(borrow values:Arr SqliteValue n,i:i64) -> SqliteValue = if i>=0 && i<n then values[i] else sqlite_null()
+private fn sq_change_at(borrow changes:Arr SqliteChange n,i:i64) -> SqliteChange = if i>=0 && i<n then changes[i] else SqliteChange {mode=2,rowid=0,payload=""}
+private fn sq_no_changes() -> Arr SqliteChange _ = arr(i in 0..0) SqliteChange {mode=2,rowid=0,payload=""}
+private fn sq_none_i() -> Arr i64 _ = arr(i in 0..0) 0
+private fn sq_bytes(value:i64,width:i64) -> Arr u8 _ = check width>=0 && width<=8 in arr(i in 0..width) u8(bit_and(shift_right(value,(width-1-i)*8),255))
+private fn sq_zeros(count:i64) -> Arr u8 _ = arr(i in 0..(if count>0 then count else 0)) u8(0)
+private fn sq_put_varint(value:i64) -> Arr u8 _
+  = let groups=loop(k=1) while k<9 && shift_right(value,7*k)!=0 next(k+1) yield k in
+    if value<0 || groups>8 then arr(i in 0..9) if i==8 then u8(bit_and(value,255)) else u8(bit_or(bit_and(shift_right(value,8+7*(7-i)),127),128)) else
+    let count=if groups<1 then 1 else groups in arr(i in 0..count) u8(bit_or(bit_and(shift_right(value,7*(count-1-i)),127),if i<count-1 then 128 else 0))
+private fn sq_int_serial(v:i64) -> i64
+  = if v==0 then 8 else if v==1 then 9 else if v>=0-128 && v<=127 then 1 else if v>=0-32768 && v<=32767 then 2 else if v>=0-8388608 && v<=8388607 then 3 else
+    if v>=0-2147483648 && v<=2147483647 then 4 else if v>=0-140737488355328 && v<=140737488355327 then 5 else 6
+; The serial type a value is stored with. The INTEGER PRIMARY KEY column is stored as null: its value is the rowid.
+private fn sq_serial(v:SqliteValue,key:bool) -> i64
+  = if key || v.kind==0 then 0 else if v.kind==1 then sq_int_serial(v.integer) else if v.kind==2 then 7 else if v.kind==3 then 13+2*len(v.text) else 12+2*len(v.text)
+private fn sq_stored(v:SqliteValue,key:bool) -> Arr u8 _
+  = if key || v.kind==0 then "" else if v.kind==1 then sq_bytes(v.integer,sq_size(sq_int_serial(v.integer))) else if v.kind==2 then sq_bytes(float_bits(v.real),8) else v.text
+private fn sq_record(borrow values:Arr SqliteValue n,key:i64) -> Arr u8 _
+  = let types=loop(i=0,out="") while i<n next(i+1,concat(out,sq_put_varint(sq_serial(sq_value_at(values,i),i==key)))) yield out in
+    let body=loop(i=0,out="") while i<n next(i+1,concat(out,sq_stored(sq_value_at(values,i),i==key))) yield out in
+    let size=loop(extra=1) while extra<9 && len(sq_put_varint(len(types)+extra))>extra next(extra+1) yield len(types)+extra in concat(sq_put_varint(size),types,body)
+; One page of a table's tree. kind 13: a leaf of rows; kind 5: an inner page, whose cells lead to children and whose last child is `right`.
+; prefix: the file header on page 1, else "". The cells sit together at the end of the page, in order.
+private fn sq_page(kind:i64,prefix:Arr u8 h,right:i64,cells:Arr u8 c,borrow sizes:Arr i64 n,usable:i64,page:i64) -> Arr u8 _
+  = let start=usable-c in let head=if kind==5 then 12 else 8 in
+    let pointers=loop(i=0,at=start,out="") while i<n next(i+1,at+sq_at(sizes,i),concat(out,sq_bytes(at,2))) yield out in
+    concat(prefix,sq_bytes(kind,1),"\x00\x00",sq_bytes(n,2),sq_bytes(if start>=65536 then 0 else start,2),"\x00",if kind==5 then sq_bytes(right,4) else "",pointers,sq_zeros(start-h-head-2*n),cells,sq_zeros(page-usable))
+private fn sq_empty_build(first:i64,room:i64) -> SqBuild = SqBuild {out="",free=first,cells="",sizes=sq_none_i(),last=0,kids=sq_none_i(),keys=sq_none_i(),room=room}
+private fn sq_reset(b:SqBuild,room:i64) -> SqBuild = b with {cells="",sizes=sq_none_i(),last=0,kids=sq_none_i(),keys=sq_none_i(),room=room}
+private fn sq_flush(b:SqBuild,usable:i64,page:i64) -> SqBuild
+  = b with {out=concat(b.out,sq_page(13,"",0,b.cells,b.sizes,usable,page)),kids=push(b.kids,b.free),keys=push(b.keys,b.last),free=b.free+1,cells="",sizes=sq_none_i()}
+; Adds a row to the leaf being filled, starting a new leaf when it is full. A row too long for a page continues on overflow pages, written at once.
+private fn sq_add(b:SqBuild,usable:i64,page:i64,rowid:i64,payload:Arr u8 total) -> SqBuild
+  = check usable>=480 in let most=usable-35 in let least=(usable-12)*32/255-23 in let spill=least+(total-least)%(usable-4) in
+    let local=if total<=most then total else if spill<=most then spill else least in let chunk=usable-4 in let count=if local==total then 0 else (total-local+chunk-1)/chunk in
+    let spilled=loop(i=0,out=b.out) while i<count next(i+1,let part=str_slice(payload,local+i*chunk,if local+(i+1)*chunk<total then local+(i+1)*chunk else total) in
+      concat(out,sq_bytes(if i==count-1 then 0 else b.free+i+1,4),part,sq_zeros(page-4-len(part)))) yield out in
+    let cell=concat(sq_put_varint(total),sq_put_varint(rowid),str_slice(payload,0,local),if count>0 then sq_bytes(b.free,4) else "") in
+    let moved=b with {out=spilled,free=b.free+count} in
+    let ready=if len(moved.sizes)>0 && len(moved.cells)+2*len(moved.sizes)+len(cell)+2>moved.room then sq_flush(moved,usable,page) else moved in
+    ready with {cells=concat(ready.cells,cell),sizes=push(ready.sizes,len(cell)),last=rowid}
+; One level up: inner pages over the pages in kids, each child but a page's last with the largest rowid below it.
+private fn sq_level_step(s:SqLevel,usable:i64,page:i64,child:i64,key:i64,i:i64,n:i64) -> SqLevel
+  = let cell=concat(sq_bytes(child,4),sq_put_varint(key)) in let b=s.b in
+    if i<n-1 && len(b.cells)+2*len(b.sizes)+len(cell)+2+(if i<n-2 then 15 else 0)<=usable-12 then s with {b=b with {cells=concat(b.cells,cell),sizes=push(b.sizes,len(cell))}} else
+    SqLevel {b=b with {out=concat(b.out,sq_page(5,"",child,b.cells,b.sizes,usable,page)),free=b.free+1,cells="",sizes=sq_none_i()},kids=push(s.kids,b.free),keys=push(s.keys,key)}
+private fn sq_level(b:SqBuild,usable:i64,page:i64) -> SqBuild
+  = let kids=b.kids in let keys=b.keys in let n=len(kids) in
+    let s=loop(i=0,s=SqLevel {b=b with {cells="",sizes=sq_none_i()},kids=sq_none_i(),keys=sq_none_i()}) while i<n next(i+1,sq_level_step(s,usable,page,sq_at(kids,i),sq_at(keys,i),i,n)) yield s in
+    s.b with {kids=s.kids,keys=s.keys}
+; Closes the tree: its root is the one page left in kids.
+private fn sq_finish(b:SqBuild,usable:i64,page:i64) -> SqBuild
+  = let closed=if len(b.sizes)>0 || len(b.kids)==0 then sq_flush(b,usable,page) else b in loop(b=closed) while len(b.kids)>1 next(sq_level(b,usable,page)) yield b
+; The change to apply next: the smallest rowid after prev (and below bound), the last one given for that rowid. -1 for none.
+private fn sq_pick(borrow changes:Arr SqliteChange n,prev:i64,started:bool,bound:i64,bounded:bool) -> i64
+  = loop(i=0,best=0-1,low=0) while i<n next(i+1,
+      let c=sq_change_at(changes,i) in if c.mode<=2 && (!started || c.rowid>prev) && (!bounded || c.rowid<bound) && (best<0 || c.rowid<=low) then i else best,
+      let c=sq_change_at(changes,i) in if c.mode<=2 && (!started || c.rowid>prev) && (!bounded || c.rowid<bound) && (best<0 || c.rowid<=low) then c.rowid else low) yield best
+private fn sq_last_for(borrow changes:Arr SqliteChange n,rowid:i64) -> i64 = loop(i=0,found=0-1) while i<n next(i+1,let c=sq_change_at(changes,i) in if c.mode<=2 && c.rowid==rowid then i else found) yield found
+private fn sq_emit(c:SqCopy,change:SqliteChange,usable:i64,page:i64) -> SqCopy
+  = if change.mode==2 then c with {prev=change.rowid,started=true} else c with {b=sq_add(c.b,usable,page,change.rowid,change.payload),prev=change.rowid,started=true,rowid=change.rowid}
+; New rows whose rowids fall before bound (or anywhere after prev, when not bounded).
+private fn sq_pending(c:SqCopy,borrow changes:Arr SqliteChange n,bound:i64,bounded:bool,usable:i64,page:i64) -> SqCopy
+  = if n==0 then c else loop(c=c,going=true) while going next(
+      let k=sq_pick(changes,c.prev,c.started,bound,bounded) in if k<0 then c else sq_emit(c,sq_change_at(changes,k),usable,page),
+      sq_pick(changes,c.prev,c.started,bound,bounded)>=0) yield c
+private fn sq_copy_row(borrow db:SqliteDb,c:SqCopy,borrow changes:Arr SqliteChange n) -> SqCopy
+  = let row=c.row in let rowid=row.rowid in let before=sq_pending(c,changes,rowid,true,db.usable,db.page) in let k=sq_last_for(changes,rowid) in let change=sq_change_at(changes,k) in
+    if k>=0 && change.mode==1 then before with {error=concat("rowid ",int_text(rowid)," already exists")} else
+    let placed=if k>=0 then sq_emit(before,change,db.usable,db.page) else before with {b=sq_add(before.b,db.usable,db.page,rowid,row.payload),prev=rowid,started=true} in
+    placed with {row=sqlite_next(db,row)}
+; A table's rows into a new tree, with the changes merged in rowid order.
+private fn sq_copy(borrow db:SqliteDb,b:SqBuild,root:i64,borrow changes:Arr SqliteChange n) -> SqCopy
+  = let walked=loop(c=SqCopy {row=sqlite_next(db,sq_start(root,0-1)),b=b,prev=0,started=false,error="",rowid=0}) while c.row.ok && !c.row.done && len(c.error)==0 next(sq_copy_row(db,c,changes)) yield c in
+    if !walked.row.ok then walked with {error=walked.row.error.message} else if len(walked.error)>0 then walked else
+    let rest=sq_pending(walked,changes,0,false,db.usable,db.page) in
+    loop(i=0,c=rest) while i<n next(i+1,let change=sq_change_at(changes,i) in if change.mode!=3 then c else
+      let rowid=if c.started && c.prev>=0 then c.prev+1 else 1 in c with {b=sq_add(c.b,db.usable,db.page,rowid,change.payload),prev=rowid,started=true,rowid=rowid}) yield c
+private fn sq_file_header(page:i64,pages:i64,change:i64,cookie:i64,user:i64,application:i64) -> Arr u8 _
+  = concat("SQLite format 3\0",sq_bytes(if page==65536 then 1 else page,2),"\x01\x01\x00\x40\x20\x20",sq_bytes(change,4),sq_bytes(pages,4),sq_bytes(0,8),sq_bytes(cookie,4),sq_bytes(4,4),sq_bytes(0,8),
+      sq_bytes(1,4),sq_bytes(user,4),sq_bytes(0,4),sq_bytes(application,4),sq_zeros(20),sq_bytes(change,4),sq_bytes(3045000,4))
+private fn sq_schema_fill(b:SqBuild,borrow entries:Arr Arr u8 _ n,usable:i64,page:i64) -> SqBuild
+  = loop(i=0,b=b) while i<n next(i+1,sq_add(b,usable,page,i+1,sq_text_at(entries,i))) yield b
+private fn sq_inner_size(borrow keys:Arr i64 n) -> i64 = loop(i=0,size=0) while i<n-1 next(i+1,size+6+len(sq_put_varint(sq_at(keys,i)))) yield size
+; The schema's tree, whose root is page 1 behind the file header, and the whole file.
+private fn sq_assemble(b:SqBuild,borrow entries:Arr Arr u8 _ n,usable:i64,page:i64,change:i64,cookie:i64,user:i64,application:i64) -> Arr u8 _
+  = check page>=512 in let small=sq_schema_fill(sq_reset(b,usable-108),entries,usable,page) in
+    if len(small.kids)==0 then concat(sq_page(13,sq_file_header(page,1+len(small.out)/page,change,cookie,user,application),0,small.cells,small.sizes,usable,page),small.out) else
+    let leaves=sq_schema_fill(sq_reset(b,usable-8),entries,usable,page) in let closed=if len(leaves.sizes)>0 then sq_flush(leaves,usable,page) else leaves in
+    let top=loop(t=closed) while len(t.kids)>1 && sq_inner_size(t.keys)>usable-112 next(sq_level(t,usable,page)) yield t in
+    let kids=top.kids in let keys=top.keys in let count=len(kids) in
+    let cells=loop(i=0,out="") while i<count-1 next(i+1,concat(out,sq_bytes(sq_at(kids,i),4),sq_put_varint(sq_at(keys,i)))) yield out in
+    let sizes=arr(i in 0..(if count>1 then count-1 else 0)) 4+len(sq_put_varint(sq_at(keys,i))) in
+    concat(sq_page(5,sq_file_header(page,1+len(top.out)/page,change,cookie,user,application),sq_at(kids,count-1),cells,sizes,usable,page),top.out)
+fn sqlite_bytes(borrow db:SqliteDb) -> Arr u8 _ = str_slice(db.data,0,len(db.data))
+; An empty database with 4,096 byte pages.
+fn sqlite_new() -> SqliteDb = sqlite_open(sq_assemble(sq_empty_build(2,4088),arr(i in 0..0) "",4096,4096,1,0,0,0))
+private fn sq_failed_write(borrow db:SqliteDb,message:Arr u8 _) -> SqliteWrite = SqliteWrite {ok=false,error=sq_error(message),db=sqlite_open(db.data),rowid=0}
+private fn sq_schema_entry(kind:Arr u8 _,name:Arr u8 _,table:Arr u8 _,root:i64,sql:Arr u8 _) -> Arr u8 _
+  = sq_record(arr(i in 0..5) if i==0 then sqlite_string(kind) else if i==1 then sqlite_string(name) else if i==2 then sqlite_string(table) else if i==3 then sqlite_integer(root) else sqlite_string(sql),0-1)
+private fn sq_pass_row(borrow db:SqliteDb,p:SqPass,borrow target:Arr u8 _,borrow changes:Arr SqliteChange n,borrow dropped:Arr u8 _) -> SqPass
+  = let row=p.row in let kind=sqlite_text(row,0) in let name=sqlite_text(row,1) in let root=sqlite_int(row,3) in let after=sqlite_next(db,row) in
+    if str_equal(kind,"index") then p with {error="a database with an index cannot be written yet"} else
+    if str_equal(kind,"table") && len(dropped)>0 && str_equal(name,dropped) then p with {row=after} else
+    if !str_equal(kind,"table") || root<=0 then p with {row=after,entries=push(p.entries,row.payload)} else
+    let ours=str_equal(name,target) in let copied=if ours then sq_copy(db,sq_reset(p.b,db.usable-8),root,changes) else sq_copy(db,sq_reset(p.b,db.usable-8),root,sq_no_changes()) in
+    if len(copied.error)>0 then p with {error=copied.error} else
+    let done=sq_finish(copied.b,db.usable,db.page) in
+    p with {row=after,b=done,entries=push(p.entries,sq_schema_entry(kind,name,sqlite_text(row,2),sq_at(done.kids,0),sqlite_text(row,4))),rowid=if ours then copied.rowid else p.rowid}
+; The whole file again: every table's rows into new trees, the changes to target merged in, a table added or left out.
+private fn sq_rewrite(borrow db:SqliteDb,borrow target:Arr u8 _,borrow changes:Arr SqliteChange n,borrow added_name:Arr u8 _,borrow added_sql:Arr u8 _,borrow dropped:Arr u8 _) -> SqliteWrite
+  = if !db.ok then sq_failed_write(db,db.error.message) else
+    if db.usable!=db.page then sq_failed_write(db,"a database with reserved page bytes cannot be written") else
+    if sq_byte(db.data,18)>1 || sq_byte(db.data,19)>1 then sq_failed_write(db,"a database in WAL mode cannot be written") else
+    let pass=loop(p=SqPass {row=sqlite_next(db,sq_start(1,0-1)),b=sq_empty_build(2,db.usable-8),entries=arr(i in 0..0) "",error="",rowid=0}) while p.row.ok && !p.row.done && len(p.error)==0
+      next(sq_pass_row(db,p,target,changes,dropped)) yield p in
+    if !pass.row.ok then sq_failed_write(db,pass.row.error.message) else if len(pass.error)>0 then sq_failed_write(db,pass.error) else
+    let grown=if len(added_sql)==0 then pass else
+      (let leaf=sq_flush(sq_reset(pass.b,db.usable-8),db.usable,db.page) in pass with {b=leaf,entries=push(pass.entries,sq_schema_entry("table",added_name,added_name,sq_at(leaf.kids,0),added_sql))}) in
+    let schema=len(added_sql)>0 || len(dropped)>0 in
+    let file=sq_assemble(grown.b,grown.entries,db.usable,db.page,bit_and(sq_u32(db.data,24)+1,4294967295),bit_and(sq_u32(db.data,40)+(if schema then 1 else 0),4294967295),sq_u32(db.data,60),sq_u32(db.data,68)) in
+    let made=sqlite_open(file) in SqliteWrite {ok=made.ok,error=made.error,db=made,rowid=grown.rowid}
+private fn sq_has_word(borrow text:Arr u8 n,borrow word:Arr u8 m) -> bool
+  = loop(i=0,found=false) while !found && i<n next(i+1,(i==0 || !sq_word(sq_byte(text,i-1))) && sq_same(text,i,word)) yield found
+; Adds an empty table. sql: its CREATE TABLE statement, kept in the schema as SQLite keeps it.
+fn sqlite_create_table(borrow db:SqliteDb,borrow sql:Arr u8 n) -> SqliteWrite
+  = let a=sq_skip(sql,0) in let b=sq_skip(sql,a+6) in let c=sq_skip(sql,b+5) in
+    let at=if sq_same(sql,c,"IF") then sq_skip(sql,sq_skip(sql,sq_skip(sql,c+2)+3)+6) else c in let name=sq_name(sql,at) in let parts=sq_columns(sql) in
+    if !sq_same(sql,a,"CREATE") || !sq_same(sql,b,"TABLE") || len(name)==0 || len(parts.names)==0 || sq_byte(sql,sq_skip(sql,sq_name_end(sql,at)))!=40 then sq_failed_write(db,"not a CREATE TABLE statement this package can use") else
+    if str_starts(name,"sqlite_") then sq_failed_write(db,"table names starting with sqlite_ are SQLite's own") else
+    if sq_has_word(sql,"UNIQUE") || (sq_has_word(sql,"PRIMARY") && parts.key<0) || sq_has_word(sql,"WITHOUT") then sq_failed_write(db,"UNIQUE, a PRIMARY KEY that is not one INTEGER column, and WITHOUT ROWID need what this package does not write") else
+    if sqlite_table(db,name).ok then sq_failed_write(db,concat("table ",name," already exists")) else sq_rewrite(db,"",sq_no_changes(),name,sql,"")
+fn sqlite_drop_table(borrow db:SqliteDb,borrow name:Arr u8 n) -> SqliteWrite
+  = if str_starts(name,"sqlite_") || !sqlite_table(db,name).ok then sq_failed_write(db,concat("no table ",name)) else sq_rewrite(db,"",sq_no_changes(),"","",name)
+; Changes to one table, gathered and then applied together by sqlite_apply.
+fn sqlite_batch(borrow db:SqliteDb,borrow name:Arr u8 n) -> SqliteBatch
+  = let table=sqlite_table(db,name) in
+    if !table.ok || str_starts(name,"sqlite_") then SqliteBatch {ok=false,error=if table.ok then sq_error("SQLite's own tables are not written") else table.error,table=str_slice(name,0,n),width=0,key=0-1,changes=sq_no_changes()} else
+    SqliteBatch {ok=true,error=sq_none(),table=str_slice(name,0,n),width=len(table.columns),key=table.key,changes=sq_no_changes()}
+private fn sq_batch_fail(batch:SqliteBatch,message:Arr u8 _) -> SqliteBatch = if !batch.ok then batch else batch with {ok=false,error=sq_error(message)}
+private fn sq_width(batch:SqliteBatch,given:i64) -> Arr u8 _ = if given==batch.width then "" else concat("table ",batch.table," has ",int_text(batch.width)," columns, ",int_text(given)," values given")
+; A new row. With an INTEGER PRIMARY KEY column, an integer there is the rowid (which must be free) and a null asks for the next one.
+fn sqlite_batch_insert(batch:SqliteBatch,borrow values:Arr SqliteValue n) -> SqliteBatch
+  = let key=sq_value_at(values,batch.key) in
+    if !batch.ok then batch else if len(sq_width(batch,n))>0 then sq_batch_fail(batch,sq_width(batch,n)) else
+    if batch.key>=0 && key.kind>1 then sq_batch_fail(batch,"the INTEGER PRIMARY KEY value must be an integer or null") else
+    batch with {changes=push(batch.changes,SqliteChange {mode=if batch.key>=0 && key.kind==1 then 1 else 3,rowid=key.integer,payload=sq_record(values,batch.key)})}
+; The row at rowid becomes these values, whether or not it existed.
+fn sqlite_batch_put(batch:SqliteBatch,rowid:i64,borrow values:Arr SqliteValue n) -> SqliteBatch
+  = let key=sq_value_at(values,batch.key) in
+    if !batch.ok then batch else if len(sq_width(batch,n))>0 then sq_batch_fail(batch,sq_width(batch,n)) else
+    if batch.key>=0 && key.kind!=0 && !(key.kind==1 && key.integer==rowid) then sq_batch_fail(batch,"the INTEGER PRIMARY KEY value differs from the rowid") else
+    batch with {changes=push(batch.changes,SqliteChange {mode=0,rowid=rowid,payload=sq_record(values,batch.key)})}
+fn sqlite_batch_delete(batch:SqliteBatch,rowid:i64) -> SqliteBatch = if !batch.ok then batch else batch with {changes=push(batch.changes,SqliteChange {mode=2,rowid=rowid,payload=""})}
+fn sqlite_apply(borrow db:SqliteDb,borrow batch:SqliteBatch) -> SqliteWrite
+  = if !batch.ok then sq_failed_write(db,batch.error.message) else sq_rewrite(db,batch.table,batch.changes,"","","")
+fn sqlite_insert(borrow db:SqliteDb,borrow table:Arr u8 t,borrow values:Arr SqliteValue n) -> SqliteWrite = sqlite_apply(db,sqlite_batch_insert(sqlite_batch(db,table),values))
+fn sqlite_put(borrow db:SqliteDb,borrow table:Arr u8 t,rowid:i64,borrow values:Arr SqliteValue n) -> SqliteWrite = sqlite_apply(db,sqlite_batch_put(sqlite_batch(db,table),rowid,values))
+fn sqlite_delete(borrow db:SqliteDb,borrow table:Arr u8 t,rowid:i64) -> SqliteWrite = sqlite_apply(db,sqlite_batch_delete(sqlite_batch(db,table),rowid))

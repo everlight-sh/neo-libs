@@ -1,0 +1,63 @@
+import "pkg:stun" as stun
+import "std:strings"
+import "std:net"
+import "std:md5"
+; A TURN client's messages (RFC 8656) over UDP: allocate a relayed address on a
+; server, permit peers, and move data through it by Send and Data indications
+; or by channels. These functions build and read datagrams; the caller owns
+; the socket, the clock and the retransmissions (a request is repeated after
+; 500 ms, doubling, like any STUN request).
+; key: MD5 of "user:realm:password" (long-term credentials).
+type TurnAuth = { ok:bool,user:Arr u8 _,realm:Arr u8 _,nonce:Arr u8 _,key:Arr u8 _ }
+; error: 0, or the server's code (401 not yet authenticated, 438 stale nonce, 437 allocation mismatch, 486 quota, 508 no capacity).
+type TurnAllocation = { ok:bool,error:i64,relayed_host:Arr u8 _,relayed_port:i64,mapped_host:Arr u8 _,mapped_port:i64,lifetime:i64 }
+type TurnResult = { ok:bool,error:i64,lifetime:i64 }
+type TurnData = { ok:bool,host:Arr u8 _,port:i64,channel:i64,data:Arr u8 _ }
+fn turn_key(user:Arr u8 u,realm:Arr u8 r,password:Arr u8 p) -> Arr u8 _ = md5(concat(user,":",realm,":",password))
+; The first request, which the server refuses with 401 and its realm and nonce. lifetime: seconds wanted, 0 for the server's default.
+fn turn_allocate(transaction:Arr u8 t,lifetime:i64) -> Arr u8 _
+  = stun::stun_message(stun::stun_kind(3,0),transaction,concat(stun::stun_attribute_bytes(25,"\x11\x00\x00\x00"),if lifetime>0 then stun::stun_attribute_bytes(13,stun::stun_number(lifetime,4)) else ""))
+; The credentials to use from now on, from a 401 or 438 response.
+fn turn_auth(response:Arr u8 n,user:Arr u8 u,password:Arr u8 p) -> TurnAuth
+  = let message=stun::stun_decode(response) in let realm=stun::stun_value(message,20) in let nonce=stun::stun_value(message,21) in
+    if !message.ok || realm.offset<0 || nonce.offset<0 then TurnAuth { ok=false,user="",realm="",nonce="",key="" } else
+    TurnAuth { ok=true,user=user,realm=realm.value,nonce=nonce.value,key=turn_key(user,realm.value,password) }
+private fn turn_signed(auth:TurnAuth,method:i64,transaction:Arr u8 t,attributes:Arr u8 n) -> Arr u8 _
+  = stun::stun_with_integrity(stun::stun_message(stun::stun_kind(method,0),transaction,concat(attributes,stun::stun_attribute_bytes(6,auth.user),stun::stun_attribute_bytes(20,auth.realm),stun::stun_attribute_bytes(21,auth.nonce))),auth.key)
+fn turn_allocate_with(auth:TurnAuth,transaction:Arr u8 t,lifetime:i64) -> Arr u8 _
+  = turn_signed(auth,3,transaction,concat(stun::stun_attribute_bytes(25,"\x11\x00\x00\x00"),if lifetime>0 then stun::stun_attribute_bytes(13,stun::stun_number(lifetime,4)) else ""))
+private fn turn_lifetime(message:stun::STUNMessage) -> i64
+  = let a=stun::stun_value(message,13) in if len(a.value)!=4 then 0 else ((str_byte(a.value,0)*256+str_byte(a.value,1))*256+str_byte(a.value,2))*256+str_byte(a.value,3)
+; Whether a response answers that transaction and is the server's: a success must carry a correct MESSAGE-INTEGRITY.
+private fn turn_answer(response:Arr u8 n,key:Arr u8 k,transaction:Arr u8 t,method:i64) -> TurnResult
+  = let message=stun::stun_decode(response) in let class=stun::stun_class(message.kind) in
+    if !message.ok || stun::stun_method(message.kind)!=method || !str_equal(message.transaction,transaction) || class<2 then TurnResult { ok=false,error=0-1,lifetime=0 } else
+    if class==3 then TurnResult { ok=false,error=stun::stun_error(message),lifetime=0 } else
+    if !stun::stun_verify(response,key) then TurnResult { ok=false,error=0-1,lifetime=0 } else TurnResult { ok=true,error=0,lifetime=turn_lifetime(message) }
+; The answer to an allocate request. error 401 or 438: take turn_auth from it and ask again. error -1: not an answer to this request, or not from the server.
+fn turn_allocated(response:Arr u8 n,key:Arr u8 k,transaction:Arr u8 t) -> TurnAllocation
+  = let result=turn_answer(response,key,transaction,3) in let message=stun::stun_decode(response) in
+    let relayed=stun::stun_endpoint(message,22,true) in let mapped=stun::stun_endpoint(message,32,true) in
+    if !result.ok || !relayed.ok then TurnAllocation { ok=false,error=if result.ok then 0-1 else result.error,relayed_host="",relayed_port=0,mapped_host="",mapped_port=0,lifetime=0 } else
+    TurnAllocation { ok=true,error=0,relayed_host=net_address_text(relayed.address),relayed_port=relayed.port,mapped_host=if mapped.ok then net_address_text(mapped.address) else "",mapped_port=mapped.port,lifetime=result.lifetime }
+; Keeps the allocation for lifetime more seconds; 0 gives it up.
+fn turn_refresh(auth:TurnAuth,transaction:Arr u8 t,lifetime:i64) -> Arr u8 _ = turn_signed(auth,4,transaction,stun::stun_attribute_bytes(13,stun::stun_number(if lifetime<0 then 0 else lifetime,4)))
+fn turn_refreshed(response:Arr u8 n,key:Arr u8 k,transaction:Arr u8 t) -> TurnResult = turn_answer(response,key,transaction,4)
+; Lets that peer address send to the relayed address, for five minutes; ask again before then.
+fn turn_permit(auth:TurnAuth,transaction:Arr u8 t,host:Arr u8 h) -> Arr u8 _ = turn_signed(auth,8,transaction,stun::stun_attribute_bytes(18,stun::stun_address_bytes(net_address(host),0,transaction,true)))
+fn turn_permitted(response:Arr u8 n,key:Arr u8 k,transaction:Arr u8 t) -> TurnResult = turn_answer(response,key,transaction,8)
+; Ties a channel number (16384 to 20479) to a peer for ten minutes: data then travels with a four byte header.
+fn turn_bind(auth:TurnAuth,transaction:Arr u8 t,channel:i64,host:Arr u8 h,port:i64) -> Arr u8 _
+  = turn_signed(auth,9,transaction,concat(stun::stun_attribute_bytes(12,concat(stun::stun_number(channel,2),"\x00\x00")),stun::stun_attribute_bytes(18,stun::stun_address_bytes(net_address(host),port,transaction,true))))
+fn turn_bound(response:Arr u8 n,key:Arr u8 k,transaction:Arr u8 t) -> TurnResult = turn_answer(response,key,transaction,9)
+; Data for a permitted peer, as a Send indication (no answer comes back).
+fn turn_send(transaction:Arr u8 t,host:Arr u8 h,port:i64,data:Arr u8 n) -> Arr u8 _
+  = stun::stun_message(stun::stun_kind(6,1),transaction,concat(stun::stun_attribute_bytes(18,stun::stun_address_bytes(net_address(host),port,transaction,true)),stun::stun_attribute_bytes(19,data)))
+fn turn_channel_data(channel:i64,data:Arr u8 n) -> Arr u8 _ = concat(stun::stun_number(channel,2),stun::stun_number(n,2),data)
+; What a datagram from the server carries from a peer: a Data indication (channel 0, with the peer's address) or channel data (the channel number).
+fn turn_received(datagram:Arr u8 n) -> TurnData
+  = let none=TurnData { ok=false,host="",port=0,channel=0,data="" } in let first=str_byte(datagram,0) in
+    if first>=64 && first<80 then (let size=str_byte(datagram,2)*256+str_byte(datagram,3) in if n<4 || 4+size>n then none else TurnData { ok=true,host="",port=0,channel=first*256+str_byte(datagram,1),data=str_slice(datagram,4,4+size) }) else
+    let message=stun::stun_decode(datagram) in let peer=stun::stun_endpoint(message,18,true) in
+    if !message.ok || message.kind!=stun::stun_kind(7,1) || !peer.ok || !stun::stun_has(message,19) then none else
+    TurnData { ok=true,host=net_address_text(peer.address),port=peer.port,channel=0,data=stun::stun_value(message,19).value }

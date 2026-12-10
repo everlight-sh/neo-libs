@@ -1,0 +1,166 @@
+import "pkg:stun" as stun
+import "std:strings"
+import "std:net"
+; ICE (RFC 8445) for one data stream over UDP: candidates, the checks that
+; find a working pair of addresses, and nomination. The agent is a value: the
+; caller owns the sockets, the clock and the candidate gathering (host
+; addresses from its sockets, reflexive ones from a STUN server with the stun
+; package, relayed ones with the turn package), and passes every datagram and
+; clock tick through it.
+; kind: "host", "srflx", "prflx" or "relay".
+type IceCandidate = { foundation:Arr u8 _,component:i64,transport:Arr u8 _,priority:i64,host:Arr u8 _,port:i64,kind:Arr u8 _,related_host:Arr u8 _,related_port:i64 }
+type IceCandidateResult = { ok:bool,value:IceCandidate }
+; state: 0 waiting, 1 check sent, 2 succeeded, 3 failed.
+type IcePair = { local:i64,remote:i64,priority:i64,state:i64,triggered:bool,wanted:bool,nominating:bool,nominated:bool,transaction:Arr u8 _,wire:Arr u8 _,sent:i64,interval:i64,tries:i64 }
+; state: 0 new, 1 checking, 2 connected, 3 failed. selected: the nominated pair's index, or -1.
+type IceAgent = { controlling:bool,tiebreaker:Arr u8 _,user:Arr u8 _,password:Arr u8 _,remote_user:Arr u8 _,remote_password:Arr u8 _,locals:Arr IceCandidate _,remotes:Arr IceCandidate _,pairs:Arr IcePair _,selected:i64,state:i64,kept:i64 }
+; send: put bytes on the wire from the socket of local candidate `local` to host and port.
+type IceSend = { agent:IceAgent,send:bool,local:i64,host:Arr u8 _,port:i64,bytes:Arr u8 _ }
+; stun: the datagram was a STUN message and is dealt with (otherwise it is the application's: DTLS, RTP). reply: bytes to send back to where it came from, or "".
+type IceReceived = { agent:IceAgent,stun:bool,reply:Arr u8 _ }
+type IceRoute = { ok:bool,local:i64,host:Arr u8 _,port:i64 }
+private fn ice_blank() -> IceCandidate = IceCandidate { foundation="",component=0,transport="",priority=0,host="",port=0,kind="",related_host="",related_port=0 }
+private fn ice_no_pair() -> IcePair = IcePair { local=0-1,remote=0-1,priority=0,state=3,triggered=false,wanted=false,nominating=false,nominated=false,transaction="",wire="",sent=0,interval=0,tries=0 }
+fn ice_candidate_at(borrow list:Arr IceCandidate n,i:i64) -> IceCandidate = if i>=0 && i<n then list[i] else ice_blank()
+fn ice_pair_at(borrow list:Arr IcePair n,i:i64) -> IcePair = if i>=0 && i<n then list[i] else ice_no_pair()
+; RFC 8445 5.1.2.1. preference: 0 to 65535, to rank this machine's addresses.
+fn ice_priority(kind:Arr u8 k,preference:i64,component:i64) -> i64
+  = let rank=if str_equal(kind,"host") then 126 else if str_equal(kind,"prflx") then 110 else if str_equal(kind,"srflx") then 100 else 0 in
+    rank*16777216+bit_and(preference,65535)*256+(256-(if component<1 then 1 else if component>256 then 256 else component))
+fn ice_host(host:Arr u8 h,port:i64,component:i64,preference:i64) -> IceCandidate
+  = IceCandidate { foundation="1",component=component,transport="udp",priority=ice_priority("host",preference,component),host=host,port=port,kind="host",related_host="",related_port=0 }
+; A server reflexive candidate: the address a STUN server saw, and the host address it was sent from.
+fn ice_reflexive(host:Arr u8 h,port:i64,base_host:Arr u8 b,base_port:i64,component:i64,preference:i64) -> IceCandidate
+  = IceCandidate { foundation="2",component=component,transport="udp",priority=ice_priority("srflx",preference,component),host=host,port=port,kind="srflx",related_host=base_host,related_port=base_port }
+; A relayed candidate: the address a TURN server allocated, and the mapped address it reported.
+fn ice_relayed(host:Arr u8 h,port:i64,mapped_host:Arr u8 b,mapped_port:i64,component:i64,preference:i64) -> IceCandidate
+  = IceCandidate { foundation="3",component=component,transport="udp",priority=ice_priority("relay",preference,component),host=host,port=port,kind="relay",related_host=mapped_host,related_port=mapped_port }
+private fn ice_word(text:Arr u8 n,k:i64) -> Arr u8 _
+  = let start=loop(i=0,seen=0,inside=false) while i<n && !(seen==k && inside) && !(seen==k+1) next(i+1,if str_byte(text,i)!=32 && !inside then seen else if str_byte(text,i)==32 && inside then seen+1 else seen,str_byte(text,i)!=32) yield (if inside && seen==k then i-1 else n) in
+    let stop=loop(i=start) while i<n && str_byte(text,i)!=32 next(i+1) yield i in str_slice(text,start,stop)
+private fn ice_after(text:Arr u8 n,name:Arr u8 m) -> Arr u8 _
+  = loop(k=6,found="",going=true) while going && len(found)==0 next(k+2,if str_equal(ice_word(text,k),name) then ice_word(text,k+1) else found,len(ice_word(text,k))>0) yield found
+; An SDP candidate attribute: "candidate:1 1 udp 2130706431 192.0.2.1 5000 typ host", with or without "a=".
+fn ice_candidate_parse(line:Arr u8 n) -> IceCandidateResult
+  = let body=if str_starts(line,"a=") then str_slice(line,2,n) else line in let text=if str_starts(body,"candidate:") then str_slice(body,10,len(body)) else body in
+    let component=int_parse(ice_word(text,1)) in let priority=int_parse(ice_word(text,3)) in let port=int_parse(ice_word(text,5)) in let kind=ice_word(text,7) in
+    let related=int_parse(ice_after(text,"rport")) in
+    if !component.ok || !priority.ok || !port.ok || !str_equal(ice_word(text,6),"typ") || len(kind)==0 || len(ice_word(text,0))==0 || port.value<0 || port.value>65535 then IceCandidateResult { ok=false,value=ice_blank() } else
+    IceCandidateResult { ok=true,value=IceCandidate { foundation=ice_word(text,0),component=component.value,transport=ice_word(text,2),priority=priority.value,host=ice_word(text,4),port=port.value,kind=kind,
+      related_host=ice_after(text,"raddr"),related_port=if related.ok then related.value else 0 } }
+fn ice_candidate_text(c:IceCandidate) -> Arr u8 _
+  = concat("candidate:",c.foundation," ",int_text(c.component)," ",c.transport," ",int_text(c.priority)," ",c.host," ",int_text(c.port)," typ ",c.kind,
+      if len(c.related_host)>0 then concat(" raddr ",c.related_host," rport ",int_text(c.related_port)) else "")
+; tiebreaker: eight random bytes. user: at least 4 characters; password: at least 22 (both go in the SDP as ice-ufrag and ice-pwd).
+fn ice_agent(controlling:bool,tiebreaker:Arr u8 t,user:Arr u8 u,password:Arr u8 p) -> IceAgent
+  = IceAgent { controlling=controlling,tiebreaker=tiebreaker,user=user,password=password,remote_user="",remote_password="",locals=arr(i in 0..0) ice_blank(),remotes=arr(i in 0..0) ice_blank(),pairs=arr(i in 0..0) ice_no_pair(),selected=0-1,state=0,kept=0 }
+fn ice_remote_credentials(agent:IceAgent,user:Arr u8 u,password:Arr u8 p) -> IceAgent = agent with { remote_user=user,remote_password=password }
+; RFC 8445 6.1.2.3, with G the controlling side's candidate priority and D the controlled side's.
+fn ice_pair_priority(controlling:i64,controlled:i64) -> i64
+  = let low=if controlling<controlled then controlling else controlled in let high=if controlling>controlled then controlling else controlled in low*4294967296+high*2+(if controlling>controlled then 1 else 0)
+private fn ice_pairable(local:IceCandidate,remote:IceCandidate) -> bool
+  = local.component==remote.component && !str_equal(local.kind,"srflx") && len(net_address(local.host))>0 && len(net_address(local.host))==len(net_address(remote.host))
+private fn ice_new_pair(agent:IceAgent,l:i64,r:i64) -> IcePair
+  = let local=ice_candidate_at(agent.locals,l) in let remote=ice_candidate_at(agent.remotes,r) in
+    ice_no_pair() with { local=l,remote=r,state=0,priority=if agent.controlling then ice_pair_priority(local.priority,remote.priority) else ice_pair_priority(remote.priority,local.priority) }
+private fn ice_pairs_plus(borrow pairs:Arr IcePair n,borrow more:Arr IcePair m) -> Arr IcePair _
+  = let extra=loop(i=0,count=0) while i<m next(i+1,if ice_pair_at(more,i).local>=0 then count+1 else count) yield count in
+    arr(i in 0..(n+(if extra>0 then extra else 0))) if i<n then ice_pair_at(pairs,i) else ice_pair_at(more,loop(j=0,seen=0,at=0-1) while at<0 && j<m next(j+1,if ice_pair_at(more,j).local>=0 then seen+1 else seen,if ice_pair_at(more,j).local>=0 && seen==i-n then j else at) yield at)
+; At most 32 candidates a side are kept.
+fn ice_add_local(agent:IceAgent,candidate:IceCandidate) -> IceAgent
+  = let locals=agent.locals in let count=len(locals) in if count>=32 then agent else
+    let grown=agent with { locals=arr(i in 0..(count+1)) if i<count then ice_candidate_at(locals,i) else candidate } in
+    let remotes=agent.remotes in grown with { pairs=ice_pairs_plus(agent.pairs,arr(r in 0..len(remotes)) if ice_pairable(candidate,ice_candidate_at(remotes,r)) then ice_new_pair(grown,count,r) else ice_no_pair()) }
+fn ice_add_remote(agent:IceAgent,candidate:IceCandidate) -> IceAgent
+  = let remotes=agent.remotes in let count=len(remotes) in if count>=32 then agent else
+    let known=loop(i=0,found=false) while !found && i<count next(i+1,str_equal(ice_candidate_at(remotes,i).host,candidate.host) && ice_candidate_at(remotes,i).port==candidate.port && ice_candidate_at(remotes,i).component==candidate.component) yield found in if known then agent else
+    let grown=agent with { remotes=arr(i in 0..(count+1)) if i<count then ice_candidate_at(remotes,i) else candidate } in
+    let locals=agent.locals in grown with { pairs=ice_pairs_plus(agent.pairs,arr(l in 0..len(locals)) if ice_pairable(ice_candidate_at(locals,l),candidate) then ice_new_pair(grown,l,count) else ice_no_pair()) }
+private fn ice_with_pair(agent:IceAgent,k:i64,pair:IcePair) -> IceAgent = let pairs=agent.pairs in agent with { pairs=arr(i in 0..len(pairs)) if i==k then pair else ice_pair_at(pairs,i) }
+private fn ice_idle(agent:IceAgent) -> IceSend = IceSend { agent=agent,send=false,local=0-1,host="",port=0,bytes="" }
+; Starts a check on pair k with a new transaction.
+private fn ice_check(agent:IceAgent,k:i64,now:i64,transaction:Arr u8 t,nominate:bool) -> IceSend
+  = let pair=ice_pair_at(agent.pairs,k) in let local=ice_candidate_at(agent.locals,pair.local) in let remote=ice_candidate_at(agent.remotes,pair.remote) in
+    let request=stun::stun_binding_request(concat(agent.remote_user,":",agent.user),agent.remote_password,transaction,ice_priority("prflx",bit_and(shift_right(local.priority,8),65535),local.component),agent.tiebreaker,agent.controlling,nominate && agent.controlling) in
+    if !request.ok then ice_idle(ice_with_pair(agent,k,pair with { state=3 })) else
+    IceSend { agent=ice_with_pair(agent,k,pair with { state=1,triggered=false,nominating=nominate && agent.controlling,transaction=transaction,wire=request.value,sent=now,interval=200,tries=1 }) with { state=if agent.state==0 then 1 else agent.state,kept=now },
+      send=true,local=pair.local,host=remote.host,port=remote.port,bytes=request.value }
+; The best pair among those keep accepts (state, triggered), or -1.
+private fn ice_best(borrow pairs:Arr IcePair n,state:i64,triggered:bool) -> i64
+  = loop(i=0,best=0-1,top=0-1) while i<n next(i+1,
+      let p=ice_pair_at(pairs,i) in if p.state==state && (!triggered || p.triggered) && p.priority>top then i else best,
+      let p=ice_pair_at(pairs,i) in if p.state==state && (!triggered || p.triggered) && p.priority>top then p.priority else top) yield best
+private fn ice_due(borrow pairs:Arr IcePair n,now:i64) -> i64 = loop(i=0,found=0-1) while found<0 && i<n next(i+1,let p=ice_pair_at(pairs,i) in if p.state==1 && now>=p.sent+p.interval then i else found) yield found
+private fn ice_settle(agent:IceAgent) -> IceAgent
+  = let pairs=agent.pairs in let open=loop(i=0,open=false) while !open && i<len(pairs) next(i+1,ice_pair_at(pairs,i).state!=3) yield open in
+    if agent.selected>=0 && ice_pair_at(pairs,agent.selected).state==3 then agent with { state=3 } else if agent.selected<0 && agent.state==1 && len(pairs)>0 && !open then agent with { state=3 } else agent
+; What to send next, if anything. Call it every 50 ms or so, and after every datagram. transaction: twelve fresh random bytes (used when a new check starts).
+fn ice_next(agent:IceAgent,now:i64,transaction:Arr u8 t) -> IceSend
+  = if len(agent.remote_password)==0 || agent.state==3 then ice_idle(agent) else
+    let due=ice_due(agent.pairs,now) in
+    if due>=0 then
+      (let pair=ice_pair_at(agent.pairs,due) in let remote=ice_candidate_at(agent.remotes,pair.remote) in
+       if pair.tries>=8 then ice_idle(ice_settle(ice_with_pair(agent,due,pair with { state=3,nominating=false }))) else
+       IceSend { agent=ice_with_pair(agent,due,pair with { sent=now,interval=if pair.interval*2>1600 then 1600 else pair.interval*2,tries=pair.tries+1 }),send=true,local=pair.local,host=remote.host,port=remote.port,bytes=pair.wire }) else
+    let urgent=ice_best(agent.pairs,0,true) in if urgent>=0 then ice_check(agent,urgent,now,transaction,false) else
+    let waiting=ice_best(agent.pairs,0,false) in if waiting>=0 then ice_check(agent,waiting,now,transaction,false) else
+    let good=ice_best(agent.pairs,2,false) in let busy=loop(i=0,busy=false) while !busy && i<len(agent.pairs) next(i+1,ice_pair_at(agent.pairs,i).state==1) yield busy in
+    ; Every check is settled and one worked: the controlling side nominates the best.
+    if agent.selected<0 && agent.controlling && good>=0 && !busy then ice_check(agent,good,now,transaction,true) else
+    ; Consent (RFC 7675): the chosen pair is checked every five seconds, and the agent fails when it stops answering.
+    if agent.selected>=0 && ice_pair_at(agent.pairs,agent.selected).state==2 && now-agent.kept>=5000 then ice_check(agent,agent.selected,now,transaction,false) else ice_idle(agent)
+; When ice_next will next have something to do, for the caller's wait: now when a check can start, else the next repeat, else a second from now.
+fn ice_wake(agent:IceAgent,now:i64) -> i64
+  = let pairs=agent.pairs in if ice_best(pairs,0,false)>=0 then now else
+    loop(i=0,at=now+1000) while i<len(pairs) next(i+1,let p=ice_pair_at(pairs,i) in if p.state==1 && p.sent+p.interval<at then p.sent+p.interval else at) yield at
+private fn ice_bytes_above(a:Arr u8 n,b:Arr u8 m) -> bool
+  = loop(i=0,verdict=0) while verdict==0 && i<n && i<m next(i+1,if str_byte(a,i)>str_byte(b,i) then 1 else if str_byte(a,i)<str_byte(b,i) then 0-1 else 0) yield verdict>=0
+private fn ice_answer(kind:i64,transaction:Arr u8 t,attributes:Arr u8 n,key:Arr u8 k) -> Arr u8 _ = stun::stun_with_fingerprint(stun::stun_with_integrity(stun::stun_message(kind,transaction,attributes),key))
+private fn ice_number(value:Arr u8 n) -> i64 = loop(i=0,v=0) while i<n && i<4 next(i+1,v*256+str_byte(value,i)) yield v
+private fn ice_find_remote(agent:IceAgent,host:Arr u8 h,port:i64) -> i64
+  = let remotes=agent.remotes in loop(i=0,found=0-1) while found<0 && i<len(remotes) next(i+1,if ice_candidate_at(remotes,i).port==port && str_equal(ice_candidate_at(remotes,i).host,host) then i else found) yield found
+private fn ice_find_pair(agent:IceAgent,local:i64,remote:i64) -> i64
+  = let pairs=agent.pairs in loop(i=0,found=0-1) while found<0 && i<len(pairs) next(i+1,if ice_pair_at(pairs,i).local==local && ice_pair_at(pairs,i).remote==remote then i else found) yield found
+private fn ice_select(agent:IceAgent,k:i64,now:i64) -> IceAgent = ice_with_pair(agent,k,ice_pair_at(agent.pairs,k) with { nominated=true,nominating=false,wanted=false }) with { selected=k,state=2,kept=now }
+private fn ice_request(agent:IceAgent,local:i64,message:stun::STUNMessage,bytes:Arr u8 n,host:Arr u8 h,port:i64,now:i64) -> IceReceived
+  = let quiet=IceReceived { agent=agent,stun=true,reply="" } in
+    if !str_equal(stun::stun_value(message,6).value,concat(agent.user,":",agent.remote_user)) && !(len(agent.remote_user)==0 && str_starts(stun::stun_value(message,6).value,concat(agent.user,":"))) then quiet else
+    if !stun::stun_verify(bytes,agent.password) then quiet else
+    let theirs=if stun::stun_has(message,32810) then stun::stun_value(message,32810).value else stun::stun_value(message,32809).value in
+    let clash=(agent.controlling && stun::stun_has(message,32810)) || (!agent.controlling && stun::stun_has(message,32809)) in
+    ; Both sides think they have the same role: the larger tiebreaker is controlling.
+    let keep=agent.controlling==ice_bytes_above(agent.tiebreaker,theirs) in
+    if clash && keep then IceReceived { agent=agent,stun=true,reply=ice_answer(stun::stun_kind(1,3),message.transaction,stun::stun_error_bytes(487,"Role Conflict"),agent.password) } else
+    let sided=if clash then ice_reroled(agent) else agent in
+    let known=ice_find_remote(sided,host,port) in
+    let widened=if known>=0 then sided else ice_add_remote(sided,IceCandidate { foundation="prflx",component=ice_candidate_at(sided.locals,local).component,transport="udp",priority=ice_number(stun::stun_value(message,36).value),host=host,port=port,kind="prflx",related_host="",related_port=0 }) in
+    let k=ice_find_pair(widened,local,ice_find_remote(widened,host,port)) in let pair=ice_pair_at(widened.pairs,k) in
+    let nominate=stun::stun_has(message,37) && !widened.controlling in
+    let after=if k<0 then widened else if pair.state==2 then (if nominate then ice_select(widened,k,now) else widened) else
+      ice_with_pair(widened,k,pair with { state=if pair.state==3 then 0 else pair.state,triggered=pair.state!=1,wanted=pair.wanted || nominate }) with { state=if widened.state==0 || widened.state==3 && widened.selected<0 then 1 else widened.state } in
+    IceReceived { agent=after,stun=true,reply=ice_answer(stun::stun_kind(1,2),message.transaction,stun::stun_attribute_bytes(32,stun::stun_address_bytes(net_address(host),port,message.transaction,true)),agent.password) }
+; The other role: pair priorities are worked out again, and checks in flight start over.
+private fn ice_reroled(agent:IceAgent) -> IceAgent
+  = let turned=agent with { controlling=!agent.controlling } in let pairs=agent.pairs in
+    turned with { pairs=arr(i in 0..len(pairs)) let p=ice_pair_at(pairs,i) in ice_new_pair(turned,p.local,p.remote) with { state=if p.state==1 then 0 else p.state,wanted=p.wanted } }
+private fn ice_response(agent:IceAgent,message:stun::STUNMessage,bytes:Arr u8 n,host:Arr u8 h,port:i64,now:i64) -> IceReceived
+  = let pairs=agent.pairs in let quiet=IceReceived { agent=agent,stun=true,reply="" } in
+    let k=loop(i=0,found=0-1) while found<0 && i<len(pairs) next(i+1,if ice_pair_at(pairs,i).state==1 && str_equal(ice_pair_at(pairs,i).transaction,message.transaction) then i else found) yield found in
+    let pair=ice_pair_at(pairs,k) in let remote=ice_candidate_at(agent.remotes,pair.remote) in
+    if k<0 || !stun::stun_verify(bytes,agent.remote_password) then quiet else
+    if stun::stun_class(message.kind)==3 then
+      (if stun::stun_error(message)==487 then IceReceived { agent=ice_reroled(agent),stun=true,reply="" } else IceReceived { agent=ice_settle(ice_with_pair(agent,k,pair with { state=3,nominating=false })),stun=true,reply="" }) else
+    ; The answer must come from the address the check went to.
+    if remote.port!=port || !str_equal(remote.host,host) then IceReceived { agent=ice_settle(ice_with_pair(agent,k,pair with { state=3,nominating=false })),stun=true,reply="" } else
+    let done=ice_with_pair(agent,k,pair with { state=2 }) with { kept=now } in
+    IceReceived { agent=if pair.nominating || (pair.wanted && !agent.controlling) then ice_select(done,k,now) else done,stun=true,reply="" }
+; A datagram arrived on the socket of local candidate `local` from host and port.
+fn ice_receive(agent:IceAgent,local:i64,bytes:Arr u8 n,host:Arr u8 h,port:i64,now:i64) -> IceReceived
+  = let first=str_byte(bytes,0) in if n<20 || first<0 || first>3 then IceReceived { agent=agent,stun=false,reply="" } else
+    let message=stun::stun_decode(bytes) in if !message.ok then IceReceived { agent=agent,stun=false,reply="" } else
+    if message.kind==stun::stun_kind(1,0) then ice_request(agent,local,message,bytes,host,port,now) else
+    if stun::stun_method(message.kind)==1 && stun::stun_class(message.kind)>=2 then ice_response(agent,message,bytes,host,port,now) else IceReceived { agent=agent,stun=true,reply="" }
+; Where the application's data goes once the agent is connected.
+fn ice_route(agent:IceAgent) -> IceRoute
+  = let pair=ice_pair_at(agent.pairs,agent.selected) in let remote=ice_candidate_at(agent.remotes,pair.remote) in
+    if agent.selected<0 || agent.state!=2 then IceRoute { ok=false,local=0-1,host="",port=0 } else IceRoute { ok=true,local=pair.local,host=remote.host,port=remote.port }

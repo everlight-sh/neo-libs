@@ -5,8 +5,10 @@ import "std:arena"
 import "std:json"
 import "std:io"
 import "std:debug"
-; provider_http PORT PROVIDER: posts one request to a local peer and prints the
-; kinds of the events the shared streaming driver returns.
+; provider_http PORT PROVIDER [COUNT]: posts one request to a local peer and prints the
+; kinds of the events the shared streaming driver returns. With COUNT, posts that
+; many requests on one kept connection, a line each, ending in "reusable" or "closed";
+; an error line carries the refusal's message.
 private fn kinds(events:Vec<provider::ProviderEvent>) -> Arr u8 _
   = loop(j=0,out="") while j<vec_len(events) next(j+1,match vec_get(events,j) { None => out,Some(item) => concat(out,item.kind,if len(item.text)>0 then concat("=",item.text) else ""," ") }) yield out
 private effect(fs,net,time,process) fn exercise(port:i64,which:i64) -> Arr u8 _
@@ -17,6 +19,21 @@ private effect(fs,net,time,process) fn exercise(port:i64,which:i64) -> Arr u8 _
     let started=provider::provider_http_start(http_socket_transport(socket_ref),which,"localhost",if which==2 then "/v1/messages" else "/v1/chat/completions",body.value,
       if which==2 then provider::messages_headers("test-key") else provider::chat_headers("test-key"),timer.value) in
     let final=loop(state=started,out="") while state.ok && !state.done next(provider::provider_http_read(state,timer.value),concat(out,kinds(state.events))) yield concat(out,kinds(state.events),if state.ok then "ok" else concat("error ",int_text(state.error.code))) in final
+type Turn = { out:Arr u8 _,open:bool }
+private effect(fs,net,time,process) fn turn(io:HttpIO<SocketHTTPCapture>,which:i64,body:Arr u8 _,deadline:i64) -> Turn
+  = let started=provider::provider_http_start_keepalive(io,which,"localhost",if which==2 then "/v1/messages" else "/v1/chat/completions",body,
+      if which==2 then provider::messages_headers("test-key") else provider::chat_headers("test-key"),deadline) in
+    loop(state=started,seen="") while state.ok && !state.done next(provider::provider_http_read(state,deadline),concat(seen,kinds(state.events)))
+      yield (let text=concat(seen,kinds(state.events),if state.ok then "ok" else concat("error ",int_text(state.error.code)," ",state.error.message)) in
+        let finished=provider::provider_http_finish(state,deadline) in let open=provider::provider_http_reusable(finished) in
+        Turn { out=concat(text,if open then " reusable\n" else " closed\n"),open=open })
+private effect(fs,net,time,process) fn kept(port:i64,which:i64,count:i64) -> Arr u8 _
+  = using arena=new_arena(4) in let timer=deadline_after(5000) in using socket=tcp_connect("127.0.0.1",port,timer.value) in
+    let status=socket_status(socket) in check status.ok in let socket_ref=adopt(socket,arena) in let io=http_socket_transport(socket_ref) in
+    let history=json_parse("[{\"role\":\"user\",\"content\":\"Hi\"}]").value in let none=json_parse("[]").value in let plain=json_parse("{}").value in
+    let body=if which==2 then provider::messages_request("claude-opus-5-5",64000,"",history,none,plain) else provider::chat_request("some-model",history,none,plain) in check body.ok in
+    let done=loop(i=0,t=Turn { out="",open=true }) while i<count && t.open next(i+1,let one=turn(io,which,body.value,timer.value) in Turn { out=concat(t.out,one.out),open=one.open }) yield t in done.out
 effect(fs,net,env,time,process) fn main() -> unit
-  = let baseline=live_resources() in let text=exercise(int_parse(cli_arg(1).value).value,int_parse(cli_arg(2).value).value) in
-    let live=live_resources() in check live==baseline in let out=print_out(concat(text,"\n")) in noop()
+  = let baseline=live_resources() in let port=int_parse(cli_arg(1).value).value in let which=int_parse(cli_arg(2).value).value in
+    let text=if cli_count()>3 then kept(port,which,int_parse(cli_arg(3).value).value) else concat(exercise(port,which),"\n") in
+    let live=live_resources() in check live==baseline in let out=print_out(text) in noop()

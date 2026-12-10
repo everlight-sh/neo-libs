@@ -1,0 +1,62 @@
+import "pkg:rtcp" as rtcp
+import "pkg:rtp" as rtp
+import "std:io"
+import "std:strings"
+; rtcp_check show < datagram: what the package reads. rtcp_check build NAME: the bytes it writes.
+; rtcp_check stats < "sequence timestamp arrival" lines, with "report NOW" lines between.
+private fn pieces(text:Arr u8 n,by:i64) -> i64 = loop(i=0,count=1) while i<n next(i+1,if str_byte(text,i)==by then count+1 else count) yield count
+; The k-th piece of text between separators.
+private fn piece(text:Arr u8 n,by:i64,k:i64) -> Arr u8 _
+  = let start=loop(i=0,seen=0) while i<n && seen<k next(i+1,if str_byte(text,i)==by then seen+1 else seen) yield i in
+    let stop=loop(i=start) while i<n && str_byte(text,i)!=by next(i+1) yield i in str_slice(text,start,stop)
+private fn hex(v:i64) -> Arr u8 _ = let d="0123456789abcdef" in arr(i in 0..8) let n=bit_and(shift_right(v,(7-i)*4),15) in if n>=0 && n<16 then d[n] else '0'
+private fn block(r:rtcp::RtcpReport) -> Arr u8 _
+  = concat(" [",hex(r.ssrc)," fraction ",int_text(r.fraction)," lost ",int_text(r.lost)," highest ",int_text(r.highest)," jitter ",int_text(r.jitter)," last ",hex(r.last)," delay ",int_text(r.delay),"]")
+private fn list(borrow numbers:Arr i64 n,wide:bool) -> Arr u8 _ = loop(i=0,out="") while i<n next(i+1,concat(out," ",if wide then hex(rtcp::rtcp_number(numbers,i)) else int_text(rtcp::rtcp_number(numbers,i)))) yield out
+private fn show(p:rtcp::RtcpPacket) -> Arr u8 _
+  = let reports=p.reports in let blocks=loop(i=0,out="") while i<len(reports) next(i+1,concat(out,block(rtcp::rtcp_report_of(p,i)))) yield out in
+    if p.kind==200 then concat("sender ",hex(p.ssrc)," ntp ",hex(p.ntp_seconds),".",hex(p.ntp_fraction)," rtp ",hex(p.rtp_time)," packets ",int_text(p.packets)," octets ",int_text(p.octets),blocks,"\n") else
+    if p.kind==201 then concat("receiver ",hex(p.ssrc),blocks,"\n") else
+    if p.kind==202 then concat("description",list(p.sources,true)," cname ",p.text,"\n") else
+    if p.kind==203 then concat("goodbye",list(p.sources,true)," reason [",p.text,"]\n") else
+    if p.kind==205 && p.format==1 then concat("nack ",hex(p.ssrc)," media ",hex(p.media),list(p.numbers,false),"\n") else
+    if p.kind==206 && p.format==1 then concat("picture loss ",hex(p.ssrc)," media ",hex(p.media),"\n") else
+    if p.kind==206 && p.format==4 then concat("full intra ",hex(p.ssrc)," media ",hex(p.media)," sequence",list(p.numbers,false),"\n") else
+    if p.kind==206 && p.format==15 then concat("remb ",hex(p.ssrc)," bitrate ",int_text(p.bitrate),list(p.sources,true),"\n") else
+    concat("other ",int_text(p.kind)," format ",int_text(p.format)," body ",int_text(len(p.body)),"\n")
+private fn a() -> rtcp::RtcpReport = rtcp::RtcpReport { ssrc=287454020,fraction=37,lost=1234,highest=137771,jitter=77,last=2712847316,delay=65536 }
+private fn two() -> Arr rtcp::RtcpReport _ = arr(i in 0..2) if i==0 then a() else rtcp::RtcpReport { ssrc=4275878552,fraction=0,lost=0,highest=7,jitter=0,last=0,delay=0 }
+private fn lost() -> Arr i64 _ = let v="100 101 105 116 117 300 65535 0 3" in let count=pieces(v,32) in arr(i in 0..(if count>0 then count else 0)) int_parse(piece(v,32,i)).value
+private fn sources() -> Arr i64 _ = arr(i in 0..2) if i==0 then 2419039790 else 287454020
+private fn build(name:Arr u8 n) -> Arr u8 _
+  = if str_equal(name,"sr") then rtcp::rtcp_sender_report(2419039790,3666596348,3722289242,2868178389,1,2,two()) else
+    if str_equal(name,"rr") then rtcp::rtcp_receiver_report(16909060,rtcp::rtcp_one_report(a())) else
+    if str_equal(name,"sdes") then rtcp::rtcp_description(2419039790,"neo@example") else
+    if str_equal(name,"bye") then rtcp::rtcp_goodbye(2419039790,"done") else
+    if str_equal(name,"nack") then rtcp::rtcp_nack(16909060,2419039790,lost()) else
+    if str_equal(name,"pli") then rtcp::rtcp_picture_loss(16909060,2419039790) else
+    if str_equal(name,"fir") then rtcp::rtcp_full_intra_request(16909060,2419039790,9) else
+    if str_equal(name,"remb") then rtcp::rtcp_remb(16909060,8927168,sources()) else
+    if str_equal(name,"negative") then rtcp::rtcp_receiver_report(1,rtcp::rtcp_one_report(a() with { lost=0-5 })) else
+    if str_equal(name,"compound") then concat(build("sr"),build("sdes"),build("nack"),build("remb"),build("bye")) else ""
+private fn field(line:Arr u8 n,i:i64) -> i64 = int_parse(piece(line,32,i)).value
+private fn stats(text:Arr u8 n) -> Arr u8 _
+  = let count=pieces(text,10) in
+    loop(i=0,state=rtcp::rtcp_receiver(77),out="") while i<count next(i+1,
+      (let line=piece(text,10,i) in if len(line)==0 then state else if str_starts(line,"report") then rtcp::rtcp_report(state,field(line,1)).state else
+        if str_starts(line,"heard") then rtcp::rtcp_heard(state,rtcp::rtcp_packet(rtcp::rtcp_parse(rtcp::rtcp_sender_report(77,field(line,1),field(line,2),0,0,0,rtcp::rtcp_no_report())),0),field(line,3)) else
+        rtcp::rtcp_received(state,field(line,0),field(line,1),field(line,2))),
+      (let line=piece(text,10,i) in if str_starts(line,"report") then concat(out,block(rtcp::rtcp_report(state,field(line,1)).report),"\n") else out)) yield out
+effect(fs,env) fn main() -> unit
+  = let mode=cli_arg(1).value in
+    if str_equal(mode,"build") then let out=print_out(build(cli_arg(2).value)) in noop() else
+    if str_equal(mode,"dtmf") then
+      (let event=rtp::rtp_dtmf_event(cli_arg(2).value) in let payload=rtp::rtp_dtmf_payload(event,str_equal(cli_arg(3).value,"end"),10,int_parse(cli_arg(4).value).value) in let back=rtp::rtp_dtmf_parse(payload) in
+       let out=print_out(concat(hex(str_byte(payload,0)*16777216+str_byte(payload,1)*65536+str_byte(payload,2)*256+str_byte(payload,3))," ",rtp::rtp_dtmf_key(back.event)," ",if back.end then "end" else "going"," ",int_text(back.volume)," ",int_text(back.duration),"\n")) in noop()) else
+    if str_equal(mode,"trip") then
+      (let out=print_out(concat(int_text(rtcp::rtcp_round_trip(a() with { last=int_parse(cli_arg(2).value).value,delay=int_parse(cli_arg(3).value).value },int_parse(cli_arg(4).value).value,int_parse(cli_arg(5).value).value)),"\n")) in noop()) else
+    let read=file_read(0,1048576) in check read.ok in
+    if str_equal(mode,"stats") then let out=print_out(stats(read.value)) in noop() else
+    let parsed=rtcp::rtcp_parse(read.value) in
+    if !parsed.ok then let out=print_out(concat("error: ",parsed.error,"\n")) in noop() else
+    let out=print_out(loop(i=0,out="") while i<rtcp::rtcp_count(parsed) next(i+1,concat(out,show(rtcp::rtcp_packet(parsed,i)))) yield out) in noop()

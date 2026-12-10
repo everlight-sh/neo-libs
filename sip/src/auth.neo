@@ -1,0 +1,64 @@
+import "std:strings"
+import "std:md5"
+import "std:sha256"
+import "message.neo"
+; Digest authentication for SIP (RFC 3261 22, RFC 7616, RFC 8760): read a
+; challenge, answer it, and check an answer on the server side. Algorithms MD5,
+; MD5-sess, SHA-256 and SHA-256-sess; quality of protection auth or none
+; (auth-int, which covers the body, is not offered or accepted).
+type SipChallenge = { ok:bool, realm:Arr u8 _, nonce:Arr u8 _, opaque:Arr u8 _, algorithm:Arr u8 _, qop:Arr u8 _, stale:bool }
+type SipCredentials = { ok:bool, user:Arr u8 _, realm:Arr u8 _, nonce:Arr u8 _, uri:Arr u8 _, response:Arr u8 _, algorithm:Arr u8 _, cnonce:Arr u8 _, count:Arr u8 _, qop:Arr u8 _, opaque:Arr u8 _ }
+; The value of name in `Digest a="x", b=y`: quoted values lose their quotes and backslashes.
+fn sip_auth_field(value:Arr u8 n,name:Arr u8 m) -> SipFound
+  = let space=sip_find(value,32,0) in let parts=sip_list(str_slice(value,if space<n then space+1 else n,n)) in
+    loop(i=0,found=SipFound { present=false,value="" }) while !found.present && i<len(parts)
+      next(i+1,let part=sip_text_at(parts,i) in let equals=sip_find(part,61,0) in
+        if equals>=len(part) || !sip_same(sip_trim(str_slice(part,0,equals)),name) then found else
+        let raw=sip_trim(str_slice(part,equals+1,len(part))) in
+        let bare=if len(raw)>=2 && sip_byte(raw,0)==34 && sip_byte(raw,len(raw)-1)==34 then str_slice(raw,1,len(raw)-1) else raw in
+        let kept=loop(j=0,count=0) while j<len(bare) next(if sip_byte(bare,j)==92 then j+2 else j+1,count+1) yield count in
+        SipFound { present=true,value=arr(k in 0..(if kept>0 then kept else 0)) u8(bit_and(loop(j=0,seen=0,c=0) while seen<=k && j<len(bare)
+          next(if sip_byte(bare,j)==92 then j+2 else j+1,seen+1,if seen==k then (if sip_byte(bare,j)==92 then sip_byte(bare,j+1) else sip_byte(bare,j)) else c) yield c,255)) }) yield found
+private fn sip_auth_has(list:Arr u8 n,item:Arr u8 m) -> bool
+  = let parts=sip_list(list) in loop(i=0,found=false) while !found && i<len(parts) next(i+1,sip_same(sip_text_at(parts,i),item)) yield found
+; A WWW-Authenticate or Proxy-Authenticate value.
+fn sip_challenge(value:Arr u8 n) -> SipChallenge
+  = let nonce=sip_auth_field(value,"nonce") in let realm=sip_auth_field(value,"realm") in let algorithm=sip_auth_field(value,"algorithm") in
+    let name=if algorithm.present then algorithm.value else "MD5" in
+    let known=sip_same(name,"MD5") || sip_same(name,"MD5-sess") || sip_same(name,"SHA-256") || sip_same(name,"SHA-256-sess") in
+    let offered=sip_auth_field(value,"qop") in
+    SipChallenge { ok=sip_same(str_slice(value,0,sip_find(value,32,0)),"Digest") && nonce.present && realm.present && known && (!offered.present || sip_auth_has(offered.value,"auth")),
+      realm=realm.value,nonce=nonce.value,opaque=sip_auth_field(value,"opaque").value,algorithm=name,qop=if offered.present then "auth" else "",stale=sip_same(sip_auth_field(value,"stale").value,"true") }
+private fn sip_hex(bytes:Arr u8 n) -> Arr u8 _
+  = let digits="0123456789abcdef" in arr(i in 0..(n*2)) let b=sip_byte(bytes,i/2) in let v=if i%2==0 then b/16 else b%16 in if v>=0 && v<16 then digits[v] else '0'
+private fn sip_hash(algorithm:Arr u8 a,text:Arr u8 n) -> Arr u8 _
+  = if n>1048576 then "" else if sip_same(str_slice(algorithm,0,3),"SHA") then sip_hex(sha256(text)) else md5_hex(text)
+; The response digest. count is the eight hex digit nonce count; qop "" gives the RFC 2069 form.
+fn sip_digest(algorithm:Arr u8 a,user:Arr u8 u,realm:Arr u8 r,password:Arr u8 p,method:Arr u8 m,uri:Arr u8 i,nonce:Arr u8 n,count:Arr u8 c,cnonce:Arr u8 d,qop:Arr u8 q) -> Arr u8 _
+  = let base=sip_hash(algorithm,concat(user,":",realm,":",password)) in
+    let session=a>5 && sip_same(str_slice(algorithm,a-5,a),"-sess") in
+    let first=if session then sip_hash(algorithm,concat(base,":",nonce,":",cnonce)) else base in
+    let second=sip_hash(algorithm,concat(method,":",uri)) in
+    if q==0 then sip_hash(algorithm,concat(first,":",nonce,":",second)) else sip_hash(algorithm,concat(first,":",nonce,":",count,":",cnonce,":",qop,":",second))
+private fn sip_count_text(count:i64) -> Arr u8 _ = let digits="0123456789abcdef" in arr(i in 0..8) let v=bit_and(shift_right(count,(7-i)*4),15) in if v>=0 && v<16 then digits[v] else '0'
+; The Authorization (or Proxy-Authorization) value that answers a challenge. cnonce: fresh random text; count: 1 for the first use of the nonce.
+fn sip_authorization(challenge:SipChallenge,user:Arr u8 u,password:Arr u8 p,method:Arr u8 m,uri:Arr u8 i,cnonce:Arr u8 c,count:i64) -> Arr u8 _
+  = let nc=sip_count_text(count) in let response=sip_digest(challenge.algorithm,user,challenge.realm,password,method,uri,challenge.nonce,nc,cnonce,challenge.qop) in
+    concat("Digest username=\"",user,"\", realm=\"",challenge.realm,"\", nonce=\"",challenge.nonce,"\", uri=\"",uri,"\", response=\"",response,"\", algorithm=",challenge.algorithm,
+      if len(challenge.qop)>0 then concat(", qop=",challenge.qop,", nc=",nc,", cnonce=\"",cnonce,"\"") else "",if len(challenge.opaque)>0 then concat(", opaque=\"",challenge.opaque,"\"") else "")
+; An Authorization or Proxy-Authorization value.
+fn sip_credentials(value:Arr u8 n) -> SipCredentials
+  = let user=sip_auth_field(value,"username") in let response=sip_auth_field(value,"response") in let nonce=sip_auth_field(value,"nonce") in let algorithm=sip_auth_field(value,"algorithm") in
+    SipCredentials { ok=sip_same(str_slice(value,0,sip_find(value,32,0)),"Digest") && user.present && response.present && nonce.present,user=user.value,realm=sip_auth_field(value,"realm").value,nonce=nonce.value,
+      uri=sip_auth_field(value,"uri").value,response=response.value,algorithm=if algorithm.present then algorithm.value else "MD5",cnonce=sip_auth_field(value,"cnonce").value,count=sip_auth_field(value,"nc").value,
+      qop=sip_auth_field(value,"qop").value,opaque=sip_auth_field(value,"opaque").value }
+; Whether the credentials answer correctly for that method and password. The caller checks that the nonce is one it issued and that the count is new.
+fn sip_credentials_valid(credentials:SipCredentials,method:Arr u8 m,password:Arr u8 p) -> bool
+  = if !credentials.ok || (len(credentials.qop)>0 && !sip_same(credentials.qop,"auth")) then false else
+    let expected=sip_digest(credentials.algorithm,credentials.user,credentials.realm,password,method,credentials.uri,credentials.nonce,credentials.count,credentials.cnonce,credentials.qop) in
+    let given=sip_lower(credentials.response) in
+    ; Every byte is compared, whatever the first difference.
+    len(expected)>0 && len(given)==len(expected) && loop(i=0,different=0) while i<len(expected) next(i+1,bit_or(different,bit_xor(sip_byte(expected,i),sip_byte(given,i)))) yield different==0
+; A challenge to send: WWW-Authenticate with 401, Proxy-Authenticate with 407.
+fn sip_challenge_text(realm:Arr u8 r,nonce:Arr u8 n,algorithm:Arr u8 a,stale:bool) -> Arr u8 _
+  = concat("Digest realm=\"",realm,"\", nonce=\"",nonce,"\", algorithm=",algorithm,", qop=\"auth\"",if stale then ", stale=true" else "")

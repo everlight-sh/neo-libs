@@ -8,10 +8,12 @@ import "std:vec"
 ; No network, credentials, model choice or application policy lives here.
 type ProviderCall = { index:i64,item:Arr u8 _,id:Arr u8 _,name:Arr u8 _,arguments:Arr u8 _,done:bool }
 type ProviderEvent = { kind:Arr u8 _,text:Arr u8 _,call:ProviderCall,value:Json }
-sealed type Responses = { response:Arr u8 _,sequence:i64,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,terminal:bool,failed:bool }
+; quick: the members a text delta needs (type, sequence_number, delta), read in one pass over the event without building a document.
+sealed type Responses = { response:Arr u8 _,sequence:i64,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,terminal:bool,failed:bool,quick:JsonFieldDecoder }
 type ProviderFeed = { state:Responses,events:Vec<ProviderEvent>,ok:bool,error:Error }
 fn responses_new() -> Responses
-  = Responses { response="",sequence= -1,calls=vec_empty::<ProviderCall>(),items=vec_empty::<Json>(),text_bytes=0,terminal=false,failed=false }
+  = Responses { response="",sequence= -1,calls=vec_empty::<ProviderCall>(),items=vec_empty::<Json>(),text_bytes=0,terminal=false,failed=false,
+      quick=json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "sequence_number" else "delta") }
 private fn provider_empty_call() -> ProviderCall = ProviderCall { index= -1,item="",id="",name="",arguments="",done=false }
 private fn provider_error(move state:Responses,code:i64,message:Arr u8 _) -> ProviderFeed
   = ProviderFeed { state=state with { failed=true,terminal=true },events=vec_empty::<ProviderEvent>(),ok=false,error=Error { code=code,message=message,position=0 } }
@@ -24,6 +26,15 @@ private fn provider_at(calls:Vec<ProviderCall>,index:i64) -> ProviderCall
 fn responses_event(move state:Responses,event:SSEEvent) -> ProviderFeed
   = if state.failed then provider_error(state,9,"provider stream already failed") else
     if state.terminal then provider_error(state,71,"event after terminal provider response") else
+    ; Text deltas are most of a stream: they are read with the prepared members alone.
+    let quick=json_decode_object(event.data,state.quick) in let quick_kind=json_field_text(quick,0) in
+    if quick.ok && quick_kind.ok && str_equal(quick_kind.value,"response.output_text.delta") then
+      (let number=json_field_int(quick,1) in
+       if !number.ok || number.value<0 || number.value<=state.sequence then provider_error(state,71,"invalid provider event or sequence") else
+       let current=state with { sequence=number.value } in
+       if len(current.response)==0 then provider_error(current,71,"provider stream missing response.created") else
+       let text=json_field_text(quick,2) in if !text.ok || current.text_bytes+len(text.value)>1048576 then provider_error(current,27,"invalid or excessive provider text") else
+       provider_event(current with { text_bytes=current.text_bytes+len(text.value) },"text",text.value,provider_empty_call(),json_value_null())) else
     let parsed=json_parse(event.data) in let doc=parsed.value in let kind=json_text(json_get(doc,"type").value) in
     let number=json_int(json_get(doc,"sequence_number").value) in
     if !parsed.ok || doc.kind!=6 || !kind.ok || !number.ok || number.value<0 || number.value<=state.sequence then provider_error(state,71,"invalid provider event or sequence") else
@@ -89,13 +100,37 @@ fn responses_continue(input:Json,items:Json,outputs:Json) -> JsonResult
 ; A 200 answer must be an event stream: Content-Type text/event-stream, or no
 ; Content-Type at all (some endpoints stream without naming the type). Any
 ; other type is rejected.
+; What a provider said when it refused: the answer's body, up to 4 KiB, read to its end when it is that short so a kept connection can be used again.
+type ProviderRefusal = { reader:HttpReader,body:Arr u8 _ }
+private effect(net,time,process) fn provider_refused<C>(io:HttpIO<C>,move reader:HttpReader,deadline:i64) -> ProviderRefusal
+  = loop(s=ProviderRefusal { reader=reader,body="" }) while s.reader.ok && !s.reader.done && len(s.body)<4096
+      next(let read=http_read_next_io(io,s.reader,deadline) in let got=if read.ok then concat(s.body,read.chunk) else s.body in ProviderRefusal { reader=read,body=got })
+      yield ProviderRefusal { reader=s.reader,body=str_slice(s.body,0,if len(s.body)<4096 then len(s.body) else 4096) }
+private fn provider_refusal_text(body:Arr u8 n) -> Arr u8 _
+  = if n==0 then "provider rejected request or did not return SSE" else concat("provider rejected request or did not return SSE: ",body)
+; The rest of an answer whose message is complete (the end of the chunked body), so that a kept connection is clean for the next request. Gives up after 64 KiB.
+private effect(net,time,process) fn provider_drain<C>(io:HttpIO<C>,move reader:HttpReader,deadline:i64) -> HttpReader
+  = loop(reader=reader,seen=0) while reader.ok && !reader.done && seen<65536 next(http_read_next_io(io,reader,deadline),seen+len(reader.chunk)+1) yield reader
 type ResponsesHTTP<C> = { io:HttpIO<C>,reader:HttpReader,sse:SSE,stream:Responses,events:Vec<ProviderEvent>,ok:bool,done:bool,error:Error }
-effect(net,time,process) fn responses_http_start<C>(io:HttpIO<C>,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ResponsesHTTP<C>
-  = let reader=http_start_io(io,"POST",path,host,body,deadline,16777216,headers) in
-    let content=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(content.value)) in
+private effect(net,time,process) fn responses_http_begin<C>(io:HttpIO<C>,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64,keep:bool) -> ResponsesHTTP<C>
+  = let reader=if keep then http_start_keepalive_io(io,"POST",path,host,body,deadline,16777216,headers) else http_start_io(io,"POST",path,host,body,deadline,16777216,headers) in
+    let content=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(content.value)) in let status=reader.status in
     let valid=reader.ok && reader.status==200 && (!content.ok || str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) in
-    ResponsesHTTP::<C> { io=io,reader=reader,sse=sse_new(),stream=responses_new(),events=vec_empty::<ProviderEvent>(),ok=valid,done= !valid,
-      error=if valid then no_error() else if !reader.ok then reader.error else Error { code=reader.status,message="provider rejected request or did not return SSE",position=0 } }
+    if valid then ResponsesHTTP::<C> { io=io,reader=reader,sse=sse_new(),stream=responses_new(),events=vec_empty::<ProviderEvent>(),ok=true,done=false,error=no_error() } else
+    if !reader.ok then ResponsesHTTP::<C> { io=io,reader=reader,sse=sse_new(),stream=responses_new(),events=vec_empty::<ProviderEvent>(),ok=false,done=true,error=reader.error } else
+    let refused=provider_refused(io,reader,deadline) in
+    ResponsesHTTP::<C> { io=io,reader=refused.reader,sse=sse_new(),stream=responses_new(),events=vec_empty::<ProviderEvent>(),ok=false,done=true,
+      error=Error { code=status,message=provider_refusal_text(refused.body),position=0 } }
+; Posts the body and checks for an event stream. A refusal's error has the status as its code and the first 4 KiB of the answer's body in its message.
+effect(net,time,process) fn responses_http_start<C>(io:HttpIO<C>,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ResponsesHTTP<C>
+  = responses_http_begin(io,host,path,body,headers,deadline,false)
+; The same on a connection that stays open: when the stream is done, responses_http_finish reads the answer to its end and
+; responses_http_reusable says whether the same io can carry the next request (no new lookup, connect or handshake).
+effect(net,time,process) fn responses_http_start_keepalive<C>(io:HttpIO<C>,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ResponsesHTTP<C>
+  = responses_http_begin(io,host,path,body,headers,deadline,true)
+effect(net,time,process) fn responses_http_finish<C>(move state:ResponsesHTTP<C>,deadline:i64) -> ResponsesHTTP<C>
+  = if !state.done then state else let io=state.io in state with { reader=provider_drain(io,state.reader,deadline) }
+fn responses_http_reusable<C>(borrow state:ResponsesHTTP<C>) -> bool = state.done && http_reader_reusable(state.reader)
 private fn responses_http_events<C>(move state:ResponsesHTTP<C>,events:Vec<SSEEvent>) -> ResponsesHTTP<C>
   = loop(i=0,state=state) while state.ok && i<vec_len(events) next(i+1,
     match vec_get(events,i) { None => state,Some(event) =>
@@ -267,9 +302,13 @@ fn messages_continue(messages:Json,state:Messages,results:Json) -> JsonResult
 ; tool calls are marked ready only then, and not after "length" or
 ; "content_filter". Only the first choice is read.
 ; Limits: 32 tool calls, 1 MiB of arguments per call, 1 MiB of text.
-sealed type Chat = { id:Arr u8 _,text:Arr u8 _,calls:Vec<ProviderCall>,finish:Arr u8 _,text_bytes:i64,terminal:bool,failed:bool }
+; top, choice, delta: the members a text chunk needs at each level, read in one pass each without building a document.
+sealed type Chat = { id:Arr u8 _,text:Arr u8 _,calls:Vec<ProviderCall>,finish:Arr u8 _,text_bytes:i64,terminal:bool,failed:bool,quick:Arr JsonFieldDecoder _ }
 type ChatFeed = { state:Chat,events:Vec<ProviderEvent>,ok:bool,error:Error }
-fn chat_new() -> Chat = Chat { id="",text="",calls=vec_empty::<ProviderCall>(),finish="",text_bytes=0,terminal=false,failed=false }
+fn chat_new() -> Chat = Chat { id="",text="",calls=vec_empty::<ProviderCall>(),finish="",text_bytes=0,terminal=false,failed=false,
+    quick=arr(k in 0..3) if k==0 then json_field_decoder(arr(i in 0..2) if i==0 then "error" else "choices") else if k==1 then json_field_decoder(arr(i in 0..2) if i==0 then "delta" else "finish_reason") else
+      json_field_decoder(arr(i in 0..3) if i==0 then "reasoning_content" else if i==1 then "content" else "tool_calls") }
+private fn chat_quick(borrow state:Chat,k:i64) -> JsonFieldDecoder = let quick=state.quick in if k>=0 && k<len(quick) then quick[k] else json_field_decoder(arr(i in 0..0) "")
 fn chat_finish_reason(borrow state:Chat) -> Arr u8 _ = str_slice(state.finish,0,len(state.finish))
 private fn chat_error(move state:Chat,code:i64,message:Arr u8 _) -> ChatFeed
   = ChatFeed { state=state with { failed=true,terminal=true },events=vec_empty::<ProviderEvent>(),ok=false,error=Error { code=code,message=message,position=0 } }
@@ -307,7 +346,22 @@ private fn chat_done(move state:Chat) -> ChatFeed
 fn chat_event(move state:Chat,event:SSEEvent) -> ChatFeed
   = if state.failed then chat_error(state,9,"provider stream already failed") else
     if state.terminal then chat_error(state,71,"event after the end of the stream") else
-    if str_equal(str_trim(event.data),"[DONE]") then chat_done(state) else
+    if len(event.data)<32 && str_equal(str_trim(event.data),"[DONE]") then chat_done(state) else
+    ; After the first chunk, one without an error or tool calls (most of a stream) is read with the prepared members alone.
+    let d_top=chat_quick(state,0) in let d_choice=chat_quick(state,1) in let d_delta=chat_quick(state,2) in
+    let top=json_decode_object(event.data,d_top) in let choices=json_field_view(top,1) in
+    let first=if choices.kind==5 then json_decode_next(json_decode_array(choices.raw,d_choice),d_choice) else json_decode_array("",d_choice) in
+    let delta_view=json_field_view(first,0) in let delta=if delta_view.kind==6 then json_decode_object(delta_view.raw,d_delta) else json_decode_object("",d_delta) in
+    if len(state.id)>0 && top.ok && !json_field_has(top,0) && (choices.kind!=5 || first.ok) && !json_field_has(delta,2) then
+      (if choices.kind!=5 || !first.present then ChatFeed { state=state,ok=true,error=no_error(),events=vec_empty::<ProviderEvent>() } else
+       let thought=json_field_text(delta,0) in let content=json_field_text(delta,1) in let reason=json_field_text(first,1) in
+       let thinking=if thought.ok then len(thought.value) else 0 in let said=if content.ok then len(content.value) else 0 in
+       if thinking+said==0 && !(reason.ok && len(reason.value)>0) then ChatFeed { state=state,ok=true,error=no_error(),events=vec_empty::<ProviderEvent>() } else
+       if state.text_bytes+thinking+said>1048576 then chat_error(state,27,"excessive provider text") else
+       let one=if thinking>0 then vec_push(vec_empty::<ProviderEvent>(),ProviderEvent { kind="thinking",text=thought.value,call=provider_empty_call(),value=json_value_null() }) else vec_empty::<ProviderEvent>() in
+       let both=if said>0 then vec_push(one,ProviderEvent { kind="text",text=content.value,call=provider_empty_call(),value=json_value_null() }) else one in
+       ChatFeed { state=state with { text_bytes=state.text_bytes+thinking+said,text=if said>0 then concat(state.text,content.value) else state.text,
+         finish=if reason.ok && len(reason.value)>0 then reason.value else state.finish },ok=true,error=no_error(),events=both }) else
     let parsed=json_parse(event.data) in let doc=parsed.value in
     if !parsed.ok || doc.kind!=6 then chat_error(state,71,"invalid provider event") else
     if provider_member(doc,"error").kind==6 then chat_error(state,5,"provider error") else
@@ -355,12 +409,27 @@ fn chat_continue(messages:Json,state:Chat,results:Json) -> JsonResult
 ; provider_http_read returns the next events (possibly none) until done.
 ; A stream that ends before its message does is an error.
 type ProviderHTTP<C> = { io:HttpIO<C>,reader:HttpReader,sse:SSE,provider:i64,responses:Responses,messages:Messages,chat:Chat,events:Vec<ProviderEvent>,ok:bool,done:bool,error:Error }
+private fn provider_http_state<C>(io:HttpIO<C>,provider:i64,move reader:HttpReader,ok:bool,error:Error) -> ProviderHTTP<C>
+  = ProviderHTTP::<C> { io=io,reader=reader,sse=sse_new(),provider=provider,responses=responses_new(),messages=messages_new(),chat=chat_new(),events=vec_empty::<ProviderEvent>(),ok=ok,done= !ok,error=error }
+private effect(net,time,process) fn provider_http_begin<C>(io:HttpIO<C>,provider:i64,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64,keep:bool) -> ProviderHTTP<C>
+  = let reader=if keep then http_start_keepalive_io(io,"POST",path,host,body,deadline,16777216,headers) else http_start_io(io,"POST",path,host,body,deadline,16777216,headers) in
+    let content=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(content.value)) in let status=reader.status in
+    let known=provider>=1 && provider<=3 in
+    let valid=known && reader.ok && reader.status==200 && (!content.ok || str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) in
+    if valid then provider_http_state(io,provider,reader,true,no_error()) else
+    if !reader.ok then (let failure=reader.error in provider_http_state(io,provider,reader,false,failure)) else
+    let refused=provider_refused(io,reader,deadline) in
+    provider_http_state(io,provider,refused.reader,false,Error { code=if known then status else 22,message=provider_refusal_text(refused.body),position=0 })
+; A refusal's error has the status as its code and the first 4 KiB of the answer's body in its message.
 effect(net,time,process) fn provider_http_start<C>(io:HttpIO<C>,provider:i64,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ProviderHTTP<C>
-  = let reader=http_start_io(io,"POST",path,host,body,deadline,16777216,headers) in
-    let content=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(content.value)) in
-    let valid=provider>=1 && provider<=3 && reader.ok && reader.status==200 && (!content.ok || str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) in
-    ProviderHTTP::<C> { io=io,reader=reader,sse=sse_new(),provider=provider,responses=responses_new(),messages=messages_new(),chat=chat_new(),events=vec_empty::<ProviderEvent>(),ok=valid,done= !valid,
-      error=if valid then no_error() else if !reader.ok then reader.error else Error { code=if provider<1 || provider>3 then 22 else reader.status,message="provider rejected request or did not return SSE",position=0 } }
+  = provider_http_begin(io,provider,host,path,body,headers,deadline,false)
+; The same on a connection that stays open. When the stream is done, provider_http_finish reads the answer to its end, and
+; provider_http_reusable then says whether the same io can carry the next request: no new lookup, connect or TLS handshake.
+effect(net,time,process) fn provider_http_start_keepalive<C>(io:HttpIO<C>,provider:i64,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ProviderHTTP<C>
+  = provider_http_begin(io,provider,host,path,body,headers,deadline,true)
+effect(net,time,process) fn provider_http_finish<C>(move state:ProviderHTTP<C>,deadline:i64) -> ProviderHTTP<C>
+  = if !state.done then state else let io=state.io in state with { reader=provider_drain(io,state.reader,deadline) }
+fn provider_http_reusable<C>(borrow state:ProviderHTTP<C>) -> bool = state.done && http_reader_reusable(state.reader)
 private fn provider_http_merge(move out:Vec<ProviderEvent>,more:Vec<ProviderEvent>) -> Vec<ProviderEvent>
   = loop(j=0,out=out) while j<vec_len(more) next(j+1,match vec_get(more,j) { None => out,Some(e) => vec_push(out,e) }) yield out
 private fn provider_http_event<C>(move state:ProviderHTTP<C>,event:SSEEvent) -> ProviderHTTP<C>

@@ -1,5 +1,8 @@
 import "std:strings"
 import "std:errors"
+import "g722.neo"
+import "resample.neo"
+import "vad.neo"
 
 ; Mono PCM16 little endian and G.711. No native codec/library calls.
 fn g711_ulaw_sample(byte:i64) -> i64

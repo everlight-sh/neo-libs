@@ -1,8 +1,8 @@
-# SQLite file reader source package
+# SQLite file source package
 
 `import "pkg:sqlite"` after adding a locked path dependency, or import
-`src/lib.neo` directly. It reads SQLite database files in Neo: the file
-format, not the SQL language, and without the SQLite library.
+`src/lib.neo` directly. It reads and writes SQLite database files in Neo: the
+file format, not the SQL language, and without the SQLite library.
 
 ```neo
 let db=sqlite_open(fs_read("app.db").value) in
@@ -26,7 +26,50 @@ continue on overflow pages, all integer widths, floats, and an
 `ALTER TABLE ADD COLUMN` has fewer values than the table has columns; the
 missing ones read as null (the column's `DEFAULT` is not applied).
 
-Not provided: writing; SQL queries; indexes (rows are found by rowid or by
+## Writing
+
+```neo
+let made=sqlite_create_table(sqlite_new(),"CREATE TABLE calls(id INTEGER PRIMARY KEY,who TEXT,seconds INTEGER)") in
+let added=sqlite_insert(made.db,"calls",values) in
+... fs_write("app.db",sqlite_bytes(added.db))
+```
+
+Each write returns `ok`, an `error`, the new database value `db` and the
+`rowid` it wrote; `sqlite_bytes(db)` is the file to save. `sqlite_new()` is
+an empty database. `sqlite_create_table(db,sql)` adds a table from its
+`CREATE TABLE` text and `sqlite_drop_table(db,name)` removes one.
+`sqlite_insert(db,table,values)` adds a row: its rowid is the
+`INTEGER PRIMARY KEY` value when one is given (it must be free), else one
+more than the largest. `sqlite_put(db,table,rowid,values)` writes the row at
+a rowid whether or not it exists, and `sqlite_delete(db,table,rowid)` removes
+one. Values are `sqlite_null()`, `sqlite_integer`, `sqlite_real`,
+`sqlite_string` and `sqlite_blob`, one for each column.
+
+Several changes to one table go together: `sqlite_batch(db,table)`, then
+`sqlite_batch_insert`, `sqlite_batch_put` and `sqlite_batch_delete`, then
+`sqlite_apply(db,batch)`. Use this for more than a few rows, because every
+write lays the whole file out again, compactly. The cost of a write is the
+size of the database, not of the change. That suits settings, state and logs
+of a few megabytes written in batches; for a busy or large database use a
+server (the `postgres` package). Nothing here locks the file or keeps a
+journal: save by writing a temporary file and renaming it, and let one
+process write.
+
+Not written: a database that has an index (`CREATE INDEX`, `UNIQUE`, or a
+`PRIMARY KEY` that is not one `INTEGER` column), `WITHOUT ROWID` tables, WAL
+mode, and files with reserved page bytes; each gives an error and leaves the
+database as it was. Constraints, defaults and triggers are not applied: the
+values given are the values stored. `AUTOINCREMENT` tables can be read and
+copied, but their sequence table is not advanced.
+
+Tested (`tests/test_sqlite_write.py`) with SQLite itself: files this package
+writes pass `PRAGMA integrity_check`, hold the same rows as a database SQLite
+changed the same way (3,500 rows, rows of 9,000 and 70,000 bytes, a mixed
+batch), keep working when SQLite then inserts, indexes and vacuums them, and
+databases SQLite made with 512, 4,096 and 65,536 byte pages keep their other
+tables, views, user version and application id after a change here.
+
+Not provided: SQL queries; indexes (rows are found by rowid or by
 scanning); `WITHOUT ROWID` tables (an error); UTF-16 databases (an error);
 the `-wal` file of a database in WAL mode, so changes not yet checkpointed
 are not seen; views and triggers. The whole file is held in memory.
