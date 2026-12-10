@@ -86,11 +86,14 @@ fn responses_continue(input:Json,items:Json,outputs:Json) -> JsonResult
 
 ; Optional I/O driver is separate from the pure protocol decoder above. It
 ; accepts the same typed transport used by TCP and pure-Neo TLS libraries.
+; A 200 answer must be an event stream: Content-Type text/event-stream, or no
+; Content-Type at all (some endpoints stream without naming the type). Any
+; other type is rejected.
 type ResponsesHTTP<C> = { io:HttpIO<C>,reader:HttpReader,sse:SSE,stream:Responses,events:Vec<ProviderEvent>,ok:bool,done:bool,error:Error }
 effect(net,time,process) fn responses_http_start<C>(io:HttpIO<C>,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ResponsesHTTP<C>
   = let reader=http_start_io(io,"POST",path,host,body,deadline,16777216,headers) in
     let content=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(content.value)) in
-    let valid=reader.ok && reader.status==200 && content.ok && (str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) in
+    let valid=reader.ok && reader.status==200 && (!content.ok || str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) in
     ResponsesHTTP::<C> { io=io,reader=reader,sse=sse_new(),stream=responses_new(),events=vec_empty::<ProviderEvent>(),ok=valid,done= !valid,
       error=if valid then no_error() else if !reader.ok then reader.error else Error { code=reader.status,message="provider rejected request or did not return SSE",position=0 } }
 private fn responses_http_events<C>(move state:ResponsesHTTP<C>,events:Vec<SSEEvent>) -> ResponsesHTTP<C>
@@ -355,7 +358,7 @@ type ProviderHTTP<C> = { io:HttpIO<C>,reader:HttpReader,sse:SSE,provider:i64,res
 effect(net,time,process) fn provider_http_start<C>(io:HttpIO<C>,provider:i64,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ProviderHTTP<C>
   = let reader=http_start_io(io,"POST",path,host,body,deadline,16777216,headers) in
     let content=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(content.value)) in
-    let valid=provider>=1 && provider<=3 && reader.ok && reader.status==200 && content.ok && (str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) in
+    let valid=provider>=1 && provider<=3 && reader.ok && reader.status==200 && (!content.ok || str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) in
     ProviderHTTP::<C> { io=io,reader=reader,sse=sse_new(),provider=provider,responses=responses_new(),messages=messages_new(),chat=chat_new(),events=vec_empty::<ProviderEvent>(),ok=valid,done= !valid,
       error=if valid then no_error() else if !reader.ok then reader.error else Error { code=if provider<1 || provider>3 then 22 else reader.status,message="provider rejected request or did not return SSE",position=0 } }
 private fn provider_http_merge(move out:Vec<ProviderEvent>,more:Vec<ProviderEvent>) -> Vec<ProviderEvent>

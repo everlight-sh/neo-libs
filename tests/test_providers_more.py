@@ -103,13 +103,17 @@ class ProviderStreaming(unittest.TestCase):
     """The shared HTTP driver against a local peer: headers, body, and a stream cut short."""
     @classmethod
     def setUpClass(cls):cls.binary=compile('tests/provider_http.neo','provider-http')
-    def serve(self,which,stream,check):
+    def serve(self,which,stream,check,kind=b'Content-Type: text/event-stream; charset=utf-8\r\n',hangs_up=False):
         def handler(c,stop):
             header,body=request(c);check(header,json.loads(body))
-            c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n')
-            for i in range(0,len(stream),7):
-                part=stream[i:i+7];c.sendall(hex(len(part))[2:].encode()+b'\r\n'+part+b'\r\n')
-            c.sendall(b'0\r\n\r\n')
+            try:
+                c.sendall(b'HTTP/1.1 200 OK\r\n'+kind+b'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n')
+                for i in range(0,len(stream),7):
+                    part=stream[i:i+7];c.sendall(hex(len(part))[2:].encode()+b'\r\n'+part+b'\r\n')
+                c.sendall(b'0\r\n\r\n')
+            except OSError:
+                # A client that rejects the answer hangs up before the stream ends.
+                if not hangs_up:raise
         with peer(handler) as port:return run(self.binary,port,which).decode().strip()
     def test_messages_over_http(self):
         def check(header,body):
@@ -127,5 +131,15 @@ class ProviderStreaming(unittest.TestCase):
         chunk=lambda delta,finish=None:json.dumps({'id':'c1','choices':[{'index':0,'delta':delta,'finish_reason':finish}]})
         self.assertEqual(self.serve(3,sse([chunk({'content':'Hello'}),chunk({},'stop'),'[DONE]']),check),'created text=Hello completed=stop ok')
         self.assertEqual(self.serve(3,sse([chunk({'content':'Hello'}),chunk({},'stop')]),check),'created text=Hello error 5')
+
+    def test_content_type(self):
+        """A 200 stream with no Content-Type is read; one that names another type is rejected."""
+        chunk=lambda delta,finish=None:json.dumps({'id':'c1','choices':[{'index':0,'delta':delta,'finish_reason':finish}]})
+        stream=sse([chunk({'content':'Hello'}),chunk({},'stop'),'[DONE]']);check=lambda header,body:None
+        self.assertEqual(self.serve(3,stream,check,b''),'created text=Hello completed=stop ok')
+        self.assertEqual(self.serve(3,stream,check,b'Content-Type: TEXT/Event-Stream\r\n'),'created text=Hello completed=stop ok')
+        self.assertEqual(self.serve(3,stream,check,b'Content-Type: application/json\r\n',True),'error 200')
+        self.assertEqual(self.serve(3,stream,check,b'Content-Type: text/event-streams\r\n',True),'error 200')
+        self.assertEqual(self.serve(1,stream,check,b'Content-Type: text/plain\r\n',True),'error 200')
 
 if __name__=='__main__':unittest.main()
