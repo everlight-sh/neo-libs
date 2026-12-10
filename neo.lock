@@ -6,7 +6,7 @@
       "dependency_paths": {},
       "name": "neo-audio",
       "path": "audio",
-      "sha256": "c2f9dadb6fd4b003880d2f508598cfabb8f587f232d4f0de2aa9355e4c7064d1",
+      "sha256": "c43a0123da0ab9b5de8edd3210b8a685f96e5917d9da7b207cc552061be76914",
       "version": "0.1.0"
     },
     "neo-dom@0.1.0": {
@@ -45,6 +45,18 @@
       "sha256": "6736b4aa6d922c17ee07907113af13f2cd91ad84c991f8f9cddc394832ad5df8",
       "version": "0.1.0"
     },
+    "neo-ice@0.1.0": {
+      "dependencies": {
+        "stun": "neo-stun@0.1.0"
+      },
+      "dependency_paths": {
+        "stun": "../stun"
+      },
+      "name": "neo-ice",
+      "path": "ice",
+      "sha256": "dfc8de5fa722126e72c9b1e9b3df71ed56f3434f849c2adfbea294bdadca8d97",
+      "version": "0.1.0"
+    },
     "neo-jsonrpc@0.1.0": {
       "dependencies": {},
       "dependency_paths": {},
@@ -68,6 +80,7 @@
         "html": "neo-html@0.1.0",
         "http-client": "neo-http-client@0.1.0",
         "http-server": "neo-http-server@0.1.0",
+        "ice": "neo-ice@0.1.0",
         "jsonrpc": "neo-jsonrpc@0.1.0",
         "jwt": "neo-jwt@0.1.0",
         "mcp": "neo-mcp@0.1.0",
@@ -76,10 +89,14 @@
         "providers": "neo-providers@0.1.0",
         "realtime": "neo-realtime@0.1.0",
         "redis": "neo-redis@0.1.0",
+        "rtcp": "neo-rtcp@0.1.0",
         "rtp": "neo-rtp@0.1.0",
+        "sdp": "neo-sdp@0.1.0",
+        "sip": "neo-sip@0.1.0",
         "sqlite": "neo-sqlite@0.1.0",
         "srtp": "neo-srtp@0.1.0",
         "stun": "neo-stun@0.1.0",
+        "turn": "neo-turn@0.1.0",
         "websocket": "neo-websocket@0.1.0"
       },
       "dependency_paths": {
@@ -88,6 +105,7 @@
         "html": "html",
         "http-client": "http-client",
         "http-server": "http-server",
+        "ice": "ice",
         "jsonrpc": "jsonrpc",
         "jwt": "jwt",
         "mcp": "mcp",
@@ -96,10 +114,14 @@
         "providers": "providers",
         "realtime": "realtime",
         "redis": "redis",
+        "rtcp": "rtcp",
         "rtp": "rtp",
+        "sdp": "sdp",
+        "sip": "sip",
         "sqlite": "sqlite",
         "srtp": "srtp",
         "stun": "stun",
+        "turn": "turn",
         "websocket": "websocket"
       },
       "name": "neo-libs-tests",
@@ -144,7 +166,7 @@
       "dependency_paths": {},
       "name": "neo-providers",
       "path": "providers",
-      "sha256": "eb5a58ec39070e5c0d8faeb895dd277e44aee33fc1b01c4b3ec43050c5f77e60",
+      "sha256": "905932d958494f3f3b84dd9c0c1fd42f6deb8ad8e1d9f86c9d37725517ea35fe",
       "version": "0.1.0"
     },
     "neo-realtime@0.1.0": {
@@ -167,12 +189,36 @@
       "sha256": "54d6dc345044843ef39c686e01e52bc38617fef5518d8eb359cffce0b6a85439",
       "version": "0.1.0"
     },
+    "neo-rtcp@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-rtcp",
+      "path": "rtcp",
+      "sha256": "825c0bfad4c964603806d357c8ccfa0fe0955dfe574801023f3117d546e64bb2",
+      "version": "0.1.0"
+    },
     "neo-rtp@0.1.0": {
       "dependencies": {},
       "dependency_paths": {},
       "name": "neo-rtp",
       "path": "rtp",
-      "sha256": "1b3b13181ff84c84d4625098ac59583bb4ddb88e17a00931e8732768be22e64c",
+      "sha256": "752459b7f596fecbe1e6154ad9229e564355f64be4ceba685d7e9952ece02275",
+      "version": "0.1.0"
+    },
+    "neo-sdp@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-sdp",
+      "path": "sdp",
+      "sha256": "f4dccb95a36a2ca50c12d4be0af9b95b26a9a88fe71af23d042d516a97213cc9",
+      "version": "0.1.0"
+    },
+    "neo-sip@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-sip",
+      "path": "sip",
+      "sha256": "498546a7b7fdeebd25c73ae89f6bf4453b99d55fcbf94bca91576ebc946f1899",
       "version": "0.1.0"
     },
     "neo-sqlite@0.1.0": {
@@ -180,7 +226,7 @@
       "dependency_paths": {},
       "name": "neo-sqlite",
       "path": "sqlite",
-      "sha256": "eb8bde5b0441edc5e8f8474a1f0976480a438f103df042eeae9fe7def031c530",
+      "sha256": "ee041e708ee573213d55390e371571d5f24146401fef6e62499681de5ab93de4",
       "version": "0.1.0"
     },
     "neo-srtp@0.1.0": {
@@ -200,7 +246,19 @@
       "dependency_paths": {},
       "name": "neo-stun",
       "path": "stun",
-      "sha256": "b57d16e6e42288d0ba2dcbcda4297f453546c5c11da3ef91b02dd295b6cd296b",
+      "sha256": "433ad59afcd41befc0151a41df6cacdcd6ca202693a75216581c6ff62d8dd591",
+      "version": "0.1.0"
+    },
+    "neo-turn@0.1.0": {
+      "dependencies": {
+        "stun": "neo-stun@0.1.0"
+      },
+      "dependency_paths": {
+        "stun": "../stun"
+      },
+      "name": "neo-turn",
+      "path": "turn",
+      "sha256": "af76661b1cbc2bc0da26aeb4d2db9f568b04e6cb28b0d27791d3c54b8ec62da9",
       "version": "0.1.0"
     },
     "neo-websocket@0.1.0": {

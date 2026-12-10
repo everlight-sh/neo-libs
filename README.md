@@ -117,7 +117,7 @@ are experimental and have not had an independent security audit.
 
 With `neo` (0.2.4 or later) on `PATH`, from this directory. The `sip` and
 `turn` packages and the resampler in `audio` use `std:md5` and the sine and
-cosine of `std:math`, which need the Neo release after 0.2.20:
+cosine of `std:math`, which need Neo 0.2.21 or later:
 
 ```sh
 neo pkg verify

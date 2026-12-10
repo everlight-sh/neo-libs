@@ -6,7 +6,7 @@
       "dependency_paths": {},
       "name": "neo-rtp",
       "path": "../rtp",
-      "sha256": "1b3b13181ff84c84d4625098ac59583bb4ddb88e17a00931e8732768be22e64c",
+      "sha256": "752459b7f596fecbe1e6154ad9229e564355f64be4ceba685d7e9952ece02275",
       "version": "0.1.0"
     },
     "neo-srtp@0.1.0": {
