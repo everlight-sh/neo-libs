@@ -17,6 +17,7 @@ a test program under `tests/`; `document-store` has none in this repository.
 
 - Usable on their own within the stated profile: `jsonrpc`, `mcp` (stdio and Streamable HTTP),
   `websocket` (client and server), `html`, `dom`, `jwt`, `oauth2`, `postgres`,
+  `redis`, `sqlite` (reading only),
   `web-security`, `web-cache` and `document-store`.
 - Narrow building blocks: `http-client` (pool bookkeeping only), `http-server`
   (streaming writer and SSE only), `providers` (three providers' text/tool
@@ -48,6 +49,8 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | [`web-cache`](web-cache/README.md) | Atomic TTL/tagged file cache with a fixed slot count, value cap and expiry sweep; bounded revalidation queue | No distributed coordination |
 | [`document-store`](document-store/README.md) | File-locked pure JSON transactions, fsync and atomic replacement | Local 16 MiB documents, no indexes or relational queries |
 | [`postgres`](postgres/README.md) | Native v3 wire, SCRAM-SHA-256, parameterized text queries and pool bookkeeping | Caller-owned verified TCP/TLS; no ORM, COPY or binary formats; real PostgreSQL 17.11 checked locally |
+| [`redis`](redis/README.md) | RESP2/RESP3 client: any command, pipelines, subscriptions, binary-safe values | Caller-owned TCP/TLS; no cluster, sentinel or pooling; tested against a protocol peer, not yet against a real server |
+| [`sqlite`](sqlite/README.md) | Reads SQLite database files: tables, rows by scan or rowid, overflow pages, JSON export | No writing, SQL, indexes, WITHOUT ROWID, UTF-16 or WAL file |
 | [`jwt`](jwt/README.md) | Native RS256/JWKS signature and OIDC code-flow ID-token validation | RSA 2048–4096/e65537 only; no signing, discovery or encrypted JWT |
 | [`oauth2`](oauth2/README.md) | Authorization code, PKCE S256, browser/provider-bound state, optional OIDC ID token plus matching userinfo | No discovery, refresh-token lifecycle or real-provider validation yet |
 | `audio` | PCM16 and G.711 μ-law/A-law, duration/rate and voiced-sample checks | No Opus PCM conversion or resampling engine |

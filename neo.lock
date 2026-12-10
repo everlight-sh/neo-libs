@@ -75,7 +75,9 @@
         "opus-packet": "neo-opus-packet@0.1.0",
         "providers": "neo-providers@0.1.0",
         "realtime": "neo-realtime@0.1.0",
+        "redis": "neo-redis@0.1.0",
         "rtp": "neo-rtp@0.1.0",
+        "sqlite": "neo-sqlite@0.1.0",
         "srtp": "neo-srtp@0.1.0",
         "stun": "neo-stun@0.1.0",
         "websocket": "neo-websocket@0.1.0"
@@ -93,7 +95,9 @@
         "opus-packet": "opus-packet",
         "providers": "providers",
         "realtime": "realtime",
+        "redis": "redis",
         "rtp": "rtp",
+        "sqlite": "sqlite",
         "srtp": "srtp",
         "stun": "stun",
         "websocket": "websocket"
@@ -155,12 +159,28 @@
       "sha256": "8b54a3725fdf902198e38751d4d790de327721622db5e8e0b28260301dfe18d7",
       "version": "0.1.0"
     },
+    "neo-redis@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-redis",
+      "path": "redis",
+      "sha256": "54d6dc345044843ef39c686e01e52bc38617fef5518d8eb359cffce0b6a85439",
+      "version": "0.1.0"
+    },
     "neo-rtp@0.1.0": {
       "dependencies": {},
       "dependency_paths": {},
       "name": "neo-rtp",
       "path": "rtp",
       "sha256": "1b3b13181ff84c84d4625098ac59583bb4ddb88e17a00931e8732768be22e64c",
+      "version": "0.1.0"
+    },
+    "neo-sqlite@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-sqlite",
+      "path": "sqlite",
+      "sha256": "eb8bde5b0441edc5e8f8474a1f0976480a438f103df042eeae9fe7def031c530",
       "version": "0.1.0"
     },
     "neo-srtp@0.1.0": {

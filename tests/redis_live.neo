@@ -1,0 +1,25 @@
+import "pkg:redis" as rd
+import "std:socket_transport"
+import "std:strings"
+import "std:io"
+; redis_live PORT: the helpers against a real server with an empty database.
+private fn expect(borrow name:Arr u8 _,fine:bool) -> Arr u8 _ = if fine then "" else concat(name,"\n")
+effect fn main(port:i64) -> unit
+  = using cancellation=new_cancellation() in let deadline=deadline_after(20000) in
+    using socket=tcp_connect_ipv4("127.0.0.1",port,deadline.value) in let status=socket_status(socket) in check status.ok in
+    using arena=new_arena(4) in let cancel_ref=adopt(cancellation,arena) in let socket_ref=adopt(socket,arena) in
+    let t=deadline.value in let c=rd::redis_connection(http_plain_transport(socket_ref,cancel_ref)) in
+    let ping=rd::redis_ping(c,t) in let set=rd::redis_set(ping.connection,"k","v\r\n\0",t) in let got=rd::redis_get(set.connection,"k",t) in
+    let a=expect("set and get",ping.ok && set.ok && got.ok && str_equal(rd::redis_text(got.value),"v\r\n\0")) in
+    let timed=rd::redis_set_for(got.connection,"t","x",60000,t) in let there=rd::redis_exists(timed.connection,"t",t) in
+    let gone=rd::redis_del(there.connection,"t",t) in let absent=rd::redis_get(gone.connection,"t",t) in
+    let b=expect("lifetime, exists, del",timed.ok && rd::redis_int(there.value).value==1 && rd::redis_int(gone.value).value==1 && rd::redis_is_null(absent.value)) in
+    let n=rd::redis_incr_by(absent.connection,"n",7,t) in let wrong=rd::redis_incr_by(n.connection,"k",1,t) in
+    let d=expect("incr and a server error",rd::redis_int(n.value).value==7 && !wrong.ok && wrong.error.code==1 && rd::redis_ok(wrong.connection)) in
+    let h=rd::redis_hset(wrong.connection,"h","f","1",t) in let hg=rd::redis_hget(h.connection,"h","f",t) in let all=rd::redis_hgetall(hg.connection,"h",t) in
+    let e=expect("hash",str_equal(rd::redis_text(hg.value),"1") && str_equal(rd::redis_text(rd::redis_field(all.value,"f")),"1")) in
+    let l=rd::redis_lpush(all.connection,"l","a",t) in let l2=rd::redis_lpush(l.connection,"l","b",t) in let pop=rd::redis_rpop(l2.connection,"l",t) in
+    let f=expect("list",rd::redis_int(l2.value).value==2 && str_equal(rd::redis_text(pop.value),"a")) in
+    let hello=rd::redis_hello3(pop.connection,t) in let all3=rd::redis_hgetall(hello.connection,"h",t) in
+    let g=expect("resp3",hello.ok && rd::redis_kind(all3.value)==7 && str_equal(rd::redis_text(rd::redis_field(all3.value,"f")),"1")) in
+    let failed=concat(a,b,d,e,f,g) in let printed=print_out(if len(failed)==0 then "redis live OK\n" else concat(failed,"redis live FAILED\n")) in noop()

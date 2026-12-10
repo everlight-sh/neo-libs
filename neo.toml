@@ -8,6 +8,8 @@ mcp={path="mcp",version="0.1.0"}
 websocket={path="websocket",version="0.1.0"}
 providers={path="providers",version="0.1.0"}
 realtime={path="realtime",version="0.1.0"}
+redis={path="redis",version="0.1.0"}
+sqlite={path="sqlite",version="0.1.0"}
 http-client={path="http-client",version="0.1.0"}
 http-server={path="http-server",version="0.1.0"}
 audio={path="audio",version="0.1.0"}

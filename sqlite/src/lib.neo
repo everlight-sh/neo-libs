@@ -1,0 +1,249 @@
+import "std:strings"
+import "std:json"
+import "std:numbers"
+
+; Reading SQLite database files: the file format, not the SQL language.
+;
+;   let db=sqlite_open(fs_read("app.db").value) in
+;   let table=sqlite_table(db,"users") in
+;   let row=sqlite_next(db,sqlite_rows(db,table)) in ... sqlite_text(row,1)
+;
+; sqlite_open takes the bytes of a database file. sqlite_tables lists the
+; tables (names, with ok and error); sqlite_table finds one, with its column names (read from its CREATE
+; TABLE text). sqlite_rows starts at the first row and sqlite_next moves to
+; the next, in rowid order; sqlite_find goes straight to a rowid through the
+; table's tree. A row is read with sqlite_rowid, sqlite_columns, sqlite_kind
+; (0 null, 1 integer, 2 float, 3 text, 4 blob), sqlite_int, sqlite_float and
+; sqlite_text (the bytes of a text or blob). sqlite_json gives a table as a
+; JSON array of objects, blobs as hex.
+;
+; Read: every page size, tables of any depth, values that continue on
+; overflow pages, all integer widths, an INTEGER PRIMARY KEY column (its
+; value is the rowid). A row written before ALTER TABLE ADD COLUMN has fewer
+; values than the table has columns: the missing ones read as null (the
+; column's DEFAULT is not applied).
+;
+; Not here: writing; SQL queries; indexes (rows are found by rowid or by
+; scanning); WITHOUT ROWID tables; UTF-16 databases; the -wal file of a
+; database in WAL mode (changes not yet checkpointed are not seen); views
+; and triggers are listed in the schema but not run.
+;
+; A file that is not a database, or whose pages do not fit together, gives
+; ok false with error.code 1 and a message; no input makes a read go outside
+; the file.
+sealed type SqliteDb = {ok:bool,error:Error,data:Arr u8 _,page:i64,usable:i64,pages:i64}
+type SqliteTable = {ok:bool,error:Error,name:Arr u8 _,root:i64,columns:Arr Arr u8 _ _,key:i64,sql:Arr u8 _}
+sealed type SqliteRow = {ok:bool,done:bool,error:Error,at_pages:Arr i64 _,at_cells:Arr i64 _,rowid:i64,payload:Arr u8 _,kinds:Arr i64 _,starts:Arr i64 _,key:i64}
+type SqVar = {value:i64,end:i64}
+type SqHeader = {at:i64,body:i64,kinds:Arr i64 _,starts:Arr i64 _}
+type SqChain = {page:i64,out:Arr u8 _,left:i64,steps:i64}
+type SqSplit = {at:i64,from:i64,depth:i64,quote:i64,names:Arr Arr u8 _ _,integers:Arr i64 _,key:i64,done:bool}
+private fn sq_none() -> Error = Error {code=0,message="",position=0}
+private fn sq_error(message:Arr u8 _) -> Error = Error {code=1,message=message,position=0}
+private fn sq_byte(borrow data:Arr u8 n,i:i64) -> i64 = if i>=0 && i<n then i64(data[i]) else 0
+private fn sq_u16(borrow data:Arr u8 n,at:i64) -> i64 = sq_byte(data,at)*256+sq_byte(data,at+1)
+private fn sq_u32(borrow data:Arr u8 n,at:i64) -> i64 = sq_u16(data,at)*65536+sq_u16(data,at+2)
+private fn sq_at(borrow values:Arr i64 n,i:i64) -> i64 = if i>=0 && i<n then values[i] else 0
+; A varint: up to nine bytes, seven bits each and all eight of the ninth.
+private fn sq_varint(borrow data:Arr u8 n,at:i64) -> SqVar
+  = loop(i=0,value=0,open=true) while open && i<9
+      next(i+1,if i==8 then bit_or(shift_left(value,8),sq_byte(data,at+i)) else bit_or(shift_left(value,7),bit_and(sq_byte(data,at+i),127)),i<8 && sq_byte(data,at+i)>=128)
+      yield SqVar {value=value,end=at+i}
+fn sqlite_open(borrow data:Arr u8 n) -> SqliteDb
+  = let none=SqliteDb {ok=false,error=sq_none(),data="",page=0,usable=0,pages=0} in
+    if n<100 || !str_equal(str_slice(data,0,16),"SQLite format 3\0") then none with {error=sq_error("not a SQLite database")} else
+    let raw=sq_u16(data,16) in let page=if raw==1 then 65536 else raw in let usable=page-sq_byte(data,20) in
+    if page<512 || bit_and(page,page-1)!=0 || usable<480 then none with {error=sq_error("the database header has an invalid page size")} else
+    if sq_u32(data,56)!=1 && sq_u32(data,56)!=0 then none with {error=sq_error("UTF-16 databases are not supported")} else
+    if n/page<1 then none with {error=sq_error("the database is shorter than one page")} else
+    SqliteDb {ok=true,error=sq_none(),data=str_slice(data,0,n),page=page,usable=usable,pages=n/page}
+; A page's first byte in the file, and where its header starts (page 1 holds the file header first).
+private fn sq_base(borrow db:SqliteDb,page:i64) -> i64 = (page-1)*db.page
+private fn sq_head(borrow db:SqliteDb,page:i64) -> i64 = sq_base(db,page)+(if page==1 then 100 else 0)
+private fn sq_kind(borrow db:SqliteDb,page:i64) -> i64 = sq_byte(db.data,sq_head(db,page))
+private fn sq_cells(borrow db:SqliteDb,page:i64) -> i64 = sq_u16(db.data,sq_head(db,page)+3)
+; Where cell i of a page starts in the file, or -1 when its pointer is outside the page.
+private fn sq_cell(borrow db:SqliteDb,page:i64,i:i64) -> i64
+  = let pointer=sq_u16(db.data,sq_head(db,page)+(if sq_kind(db,page)==5 then 12 else 8)+2*i) in
+    if pointer<8 || pointer>=db.usable then -1 else sq_base(db,page)+pointer
+private fn sq_valid(borrow db:SqliteDb,page:i64) -> bool = page>=1 && page<=db.pages
+private fn sq_failed(row:SqliteRow,message:Arr u8 _) -> SqliteRow = row with {ok=false,done=true,error=sq_error(message)}
+; How many bytes a stored value of a serial type takes.
+private fn sq_size(kind:i64) -> i64
+  = if kind<=4 then (if kind<0 then 0 else kind) else if kind==5 then 6 else if kind==6 || kind==7 then 8 else if kind<12 then 0 else (kind-12)/2
+; The row in a leaf cell at `at`: its rowid, its whole payload, and where each value is.
+private fn sq_load(borrow db:SqliteDb,move row:SqliteRow,at:i64) -> SqliteRow
+  = let size=sq_varint(db.data,at) in let rowid=sq_varint(db.data,size.end) in let total=size.value in
+    if total<0 || total>1073741824 then sq_failed(row,"a row is larger than 1 GiB") else
+    check db.usable>=480 in let most=db.usable-35 in let least=(db.usable-12)*32/255-23 in
+    let spill=least+(total-least)%(db.usable-4) in let local=if total<=most then total else if spill<=most then spill else least in
+    if rowid.end+local>len(db.data) then sq_failed(row,"a row runs past the end of the file") else
+    let first=str_slice(db.data,rowid.end,rowid.end+local) in
+    let whole=if local==total then SqChain {page=0,out=first,left=0,steps=0} else
+      loop(s=SqChain {page=sq_u32(db.data,rowid.end+local),out=first,left=total-local,steps=0}) while s.left>0 && sq_valid(db,s.page) && s.steps<=db.pages
+        next(let take=if s.left<db.usable-4 then s.left else db.usable-4 in let base=sq_base(db,s.page) in
+          SqChain {page=sq_u32(db.data,base),out=concat(s.out,str_slice(db.data,base+4,base+4+take)),left=s.left-take,steps=s.steps+1}) yield s in
+    if whole.left>0 then sq_failed(row,"a row's overflow pages do not fit together") else
+    let payload=whole.out in let header=sq_varint(payload,0) in
+    if header.value<1 || header.value>len(payload) then sq_failed(row,"a row has an invalid header") else
+    let h=loop(s=SqHeader {at=header.end,body=header.value,kinds=arr(i in 0..0) 0,starts=arr(i in 0..0) 0}) while s.at<header.value
+      next(let kind=sq_varint(payload,s.at) in SqHeader {at=kind.end,body=s.body+sq_size(kind.value),kinds=push(s.kinds,kind.value),starts=push(s.starts,s.body)}) yield s in
+    if h.at!=header.value || h.body>len(payload) then sq_failed(row,"a row's values do not fit its size") else
+    row with {rowid=rowid.value,payload=payload,kinds=h.kinds,starts=h.starts}
+type SqWalk = {row:SqliteRow,found:bool}
+private fn sq_pop(move row:SqliteRow) -> SqliteRow
+  = let depth=len(row.at_pages) in if depth<=1 then row with {done=true,at_pages=arr(i in 0..0) 0,at_cells=arr(i in 0..0) 0} else
+    row with {at_pages=arr(i in 0..depth-1) sq_at(row.at_pages,i),at_cells=arr(i in 0..depth-1) sq_at(row.at_cells,i)}
+private fn sq_bump(move row:SqliteRow) -> SqliteRow
+  = let depth=len(row.at_cells) in let cells=row.at_cells in row with {at_cells=arr(i in 0..depth) if i==depth-1 then sq_at(cells,i)+1 else sq_at(cells,i)}
+private fn sq_push(move row:SqliteRow,page:i64,cell:i64) -> SqliteRow = row with {at_pages=push(row.at_pages,page),at_cells=push(row.at_cells,cell)}
+; One move through the tree: into a child, on to a row, or back to the parent.
+private fn sq_step(borrow db:SqliteDb,move s:SqWalk) -> SqWalk
+  = let depth=len(s.row.at_pages) in
+    if depth==0 then SqWalk {row=s.row with {done=true},found=false} else
+    if depth>64 then SqWalk {row=sq_failed(s.row,"the table's tree is deeper than a SQLite file can be"),found=false} else
+    let page=sq_at(s.row.at_pages,depth-1) in let cell=sq_at(s.row.at_cells,depth-1) in
+    if !sq_valid(db,page) then SqWalk {row=sq_failed(s.row,"a page number is outside the file"),found=false} else
+    let kind=sq_kind(db,page) in let count=sq_cells(db,page) in
+    if kind==13 then
+      (if cell>=count then SqWalk {row=sq_pop(s.row),found=false} else
+       let at=sq_cell(db,page,cell) in if at<0 then SqWalk {row=sq_failed(s.row,"a cell pointer is outside its page"),found=false} else
+       let loaded=sq_load(db,sq_bump(s.row),at) in SqWalk {row=loaded,found=loaded.ok}) else
+    if kind!=5 then SqWalk {row=sq_failed(s.row,"a page of the table is not a table page"),found=false} else
+    if cell>count then SqWalk {row=sq_pop(s.row),found=false} else
+    let at=if cell<count then sq_cell(db,page,cell) else 0 in
+    if at<0 then SqWalk {row=sq_failed(s.row,"a cell pointer is outside its page"),found=false} else
+    let child=if cell<count then sq_u32(db.data,at) else sq_u32(db.data,sq_head(db,page)+8) in
+    SqWalk {row=sq_push(sq_bump(s.row),child,0),found=false}
+private fn sq_start(root:i64,key:i64) -> SqliteRow
+  = SqliteRow {ok=true,done=false,error=sq_none(),at_pages=arr(i in 0..1) root,at_cells=arr(i in 0..1) 0,rowid=0,payload="",kinds=arr(i in 0..0) 0,starts=arr(i in 0..0) 0,key=key}
+; The next row, in rowid order; done is true after the last one.
+fn sqlite_next(borrow db:SqliteDb,move row:SqliteRow) -> SqliteRow
+  = if !row.ok || row.done then row else
+    let walked=loop(s=SqWalk {row=row,found=false}) while !s.found && s.row.ok && !s.row.done next(sq_step(db,s)) yield s in walked.row
+; Before the first row of a table: call sqlite_next to reach it.
+fn sqlite_rows(borrow db:SqliteDb,borrow table:SqliteTable) -> SqliteRow
+  = if !db.ok then sq_failed(sq_start(0,-1),db.error.message) else if !table.ok then sq_failed(sq_start(0,-1),table.error.message) else sq_start(table.root,table.key)
+type SqSeek = {page:i64,cell:i64,steps:i64,found:bool,failed:bool}
+; The row with this rowid; done is true when the table has none.
+fn sqlite_find(borrow db:SqliteDb,borrow table:SqliteTable,rowid:i64) -> SqliteRow
+  = let row=sqlite_rows(db,table) in if !row.ok then row else
+    let leaf=loop(s=SqSeek {page=table.root,cell=0,steps=0,found=false,failed=false}) while !s.found && !s.failed
+      next(if !sq_valid(db,s.page) || s.steps>64 then s with {failed=true} else
+        let kind=sq_kind(db,s.page) in let count=sq_cells(db,s.page) in
+        if kind==13 then s with {found=true} else if kind!=5 then s with {failed=true} else
+        ; The first cell whose key is not below the rowid leads to it; past the last, the right-most child does.
+        let cell=loop(i=0,stop=false) while !stop && i<count
+          next(if sq_varint(db.data,sq_cell(db,s.page,i)+4).value>=rowid || sq_cell(db,s.page,i)<0 then i else i+1,sq_varint(db.data,sq_cell(db,s.page,i)+4).value>=rowid || sq_cell(db,s.page,i)<0) yield i in
+        let at=if cell<count then sq_cell(db,s.page,cell) else 0 in
+        if at<0 then s with {failed=true} else s with {page=if cell<count then sq_u32(db.data,at) else sq_u32(db.data,sq_head(db,s.page)+8),steps=s.steps+1}) yield s in
+    if leaf.failed then sq_failed(row,"the table's pages do not fit together") else
+    let count=sq_cells(db,leaf.page) in
+    let cell=loop(i=0,found=-1) while found<0 && i<count
+      next(i+1,let at=sq_cell(db,leaf.page,i) in if at>=0 && sq_varint(db.data,sq_varint(db.data,at).end).value==rowid then i else -1) yield found in
+    if cell<0 then row with {done=true} else sq_load(db,row,sq_cell(db,leaf.page,cell))
+fn sqlite_rowid(borrow row:SqliteRow) -> i64 = row.rowid
+fn sqlite_columns(borrow row:SqliteRow) -> i64 = len(row.kinds)
+; 0 null, 1 integer, 2 float, 3 text, 4 blob.
+fn sqlite_kind(borrow row:SqliteRow,column:i64) -> i64
+  = if column<0 || column>=len(row.kinds) then (if column==row.key && column>=0 then 1 else 0) else
+    let kind=sq_at(row.kinds,column) in
+    if kind==0 then (if column==row.key then 1 else 0) else if kind==7 then 2 else if kind<12 then 1 else if kind%2==1 then 3 else 4
+fn sqlite_int(borrow row:SqliteRow,column:i64) -> i64
+  = let kind=if column>=0 && column<len(row.kinds) then sq_at(row.kinds,column) else 0 in
+    if kind==0 then (if column==row.key && column>=0 then row.rowid else 0) else if kind==8 then 0 else if kind==9 then 1 else
+    if kind==7 then i64(bits_float(sqlite_bits(row,column))) else if kind>=12 then 0 else
+    let size=sq_size(kind) in let at=sq_at(row.starts,column) in
+    let raw=loop(i=0,value=0) while i<size next(i+1,bit_or(shift_left(value,8),sq_byte(row.payload,at+i))) yield value in
+    if size<8 && sq_byte(row.payload,at)>=128 then raw-shift_left(1,size*8) else raw
+private fn sqlite_bits(borrow row:SqliteRow,column:i64) -> i64
+  = let at=sq_at(row.starts,column) in loop(i=0,value=0) while i<8 next(i+1,bit_or(shift_left(value,8),sq_byte(row.payload,at+i))) yield value
+fn sqlite_float(borrow row:SqliteRow,column:i64) -> f64
+  = if column>=0 && column<len(row.kinds) && sq_at(row.kinds,column)==7 then bits_float(sqlite_bits(row,column)) else f64(sqlite_int(row,column))
+; The bytes of a text or blob; "" for other kinds.
+fn sqlite_text(borrow row:SqliteRow,column:i64) -> Arr u8 _
+  = let kind=if column>=0 && column<len(row.kinds) then sq_at(row.kinds,column) else 0 in
+    if kind<12 then "" else let at=sq_at(row.starts,column) in str_slice(row.payload,at,at+sq_size(kind))
+private fn sq_upper(c:i64) -> i64 = if c>=97 && c<=122 then c-32 else c
+private fn sq_word(c:i64) -> bool = (c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==95 || c>=128
+private fn sq_same(borrow text:Arr u8 n,from:i64,borrow word:Arr u8 m) -> bool
+  = from+m<=n && !sq_word(sq_byte(text,from+m)) && loop(i=0,same=true) while same && i<m next(i+1,sq_upper(sq_byte(text,from+i))==sq_byte(word,i)) yield same
+private fn sq_same_name(borrow a:Arr u8 n,borrow b:Arr u8 m) -> bool
+  = n==m && loop(i=0,same=true) while same && i<n next(i+1,sq_upper(sq_byte(a,i))==sq_upper(sq_byte(b,i))) yield same
+private fn sq_blank(c:i64) -> bool = c==32 || c==9 || c==10 || c==13
+private fn sq_skip(borrow text:Arr u8 n,from:i64) -> i64 = loop(i=from) while i<n && sq_blank(sq_byte(text,i)) next(i+1) yield i
+; A name at `from`: bare, or in "double quotes", `backticks`, [brackets] or 'single quotes'. Gives where it ends.
+private fn sq_name_end(borrow text:Arr u8 n,from:i64) -> i64
+  = let c=sq_byte(text,from) in let close=if c==34 || c==96 || c==39 then c else if c==91 then 93 else 0 in
+    if close==0 then loop(i=from) while i<n && sq_word(sq_byte(text,i)) next(i+1) yield i else
+    loop(i=from+1) while i<n && sq_byte(text,i)!=close next(i+1) yield i+1
+private fn sq_name(borrow text:Arr u8 n,from:i64) -> Arr u8 _
+  = let end=sq_name_end(text,from) in let c=sq_byte(text,from) in
+    if c==34 || c==96 || c==39 || c==91 then str_slice(text,from+1,if end-1>from+1 then end-1 else from+1) else str_slice(text,from,end)
+; One part of the column list, text[from..to): a column's name is added; key
+; becomes its index when the column is INTEGER PRIMARY KEY.
+private fn sq_part(borrow text:Arr u8 n,move s:SqSplit,from:i64,to:i64) -> SqSplit
+  = let a=sq_skip(text,from) in
+    if a>=to then s else
+    if sq_same(text,a,"PRIMARY") then
+      ; PRIMARY KEY(name) over one INTEGER column makes that column the rowid.
+      (let open=loop(i=a) while i<to && sq_byte(text,i)!=40 next(i+1) yield i in let first=sq_skip(text,open+1) in
+       let after=sq_skip(text,sq_name_end(text,first)) in let name=sq_name(text,first) in
+       let index=loop(i=0,found=-1) while found<0 && i<len(s.names) next(i+1,if sq_same_name(sq_text_at(s.names,i),name) then i else -1) yield found in
+       if open<to && sq_byte(text,after)==41 && index>=0 && sq_at(s.integers,index)==1 then s with {key=index} else s) else
+    if sq_same(text,a,"CONSTRAINT") || sq_same(text,a,"UNIQUE") || sq_same(text,a,"CHECK") || sq_same(text,a,"FOREIGN") then s else
+    let end=sq_name_end(text,a) in let kind=sq_skip(text,end) in
+    let primary=loop(i=kind,found=false) while !found && i<to next(i+1,sq_same(text,i,"PRIMARY") && sq_same(text,sq_skip(text,i+7),"KEY") && (i==kind || !sq_word(sq_byte(text,i-1)))) yield found in
+    let integer=sq_same(text,kind,"INTEGER") in
+    s with {names=push(s.names,sq_name(text,a)),integers=push(s.integers,if integer then 1 else 0),key=if primary && integer then len(s.names) else s.key}
+; The column names of a CREATE TABLE text.
+private fn sq_columns(borrow text:Arr u8 n) -> SqSplit
+  = let open=loop(i=0) while i<n && sq_byte(text,i)!=40 next(i+1) yield i in
+    loop(s=SqSplit {at=open+1,from=open+1,depth=0,quote=0,names=arr(i in 0..0) "",integers=arr(i in 0..0) 0,key=-1,done=open>=n}) while !s.done && s.at<=n
+      next(let c=if s.at<n then sq_byte(text,s.at) else 41 in
+        if s.quote!=0 then s with {at=s.at+1,quote=if c==s.quote then 0 else s.quote} else
+        if c==39 || c==34 || c==96 then s with {at=s.at+1,quote=c} else if c==91 then s with {at=s.at+1,quote=93} else
+        if c==40 then s with {at=s.at+1,depth=s.depth+1} else
+        if c==41 && s.depth>0 then s with {at=s.at+1,depth=s.depth-1} else
+        if c==41 then sq_part(text,s,s.from,s.at) with {done=true} else
+        if c==44 && s.depth==0 then sq_part(text,s,s.from,s.at) with {at=s.at+1,from=s.at+1} else s with {at=s.at+1}) yield s
+private fn sq_schema() -> SqliteTable
+  = SqliteTable {ok=true,error=sq_none(),name="sqlite_schema",root=1,columns=arr(i in 0..5) if i==0 then "type" else if i==1 then "name" else if i==2 then "tbl_name" else if i==3 then "rootpage" else "sql",key=-1,sql=""}
+; The names of the tables, in the order the schema holds them; SQLite's own tables (sqlite_...) are left out.
+type SqliteNames = {ok:bool,error:Error,names:Arr Arr u8 _ _}
+type SqNames = {row:SqliteRow,names:Arr Arr u8 _ _}
+fn sqlite_tables(borrow db:SqliteDb) -> SqliteNames
+  = if !db.ok then SqliteNames {ok=false,error=db.error,names=sq_no_names()} else
+    let s=loop(s=SqNames {row=sqlite_next(db,sqlite_rows(db,sq_schema())),names=sq_no_names()}) while s.row.ok && !s.row.done
+      next(SqNames {row=sqlite_next(db,s.row),names=if str_equal(sqlite_text(s.row,0),"table") && !str_starts(sqlite_text(s.row,1),"sqlite_") then push(s.names,sqlite_text(s.row,1)) else s.names}) yield s in
+    SqliteNames {ok=s.row.ok,error=s.row.error,names=s.names}
+fn sqlite_table(borrow db:SqliteDb,borrow name:Arr u8 _) -> SqliteTable
+  = let none=SqliteTable {ok=false,error=sq_none(),name=str_slice(name,0,len(name)),root=0,columns=arr(i in 0..0) "",key=-1,sql=""} in
+    if !db.ok then none with {error=db.error} else
+    if str_equal(name,"sqlite_schema") || str_equal(name,"sqlite_master") then sq_schema() else
+    let row=loop(row=sqlite_next(db,sqlite_rows(db,sq_schema()))) while row.ok && !row.done && !(str_equal(sqlite_text(row,0),"table") && str_equal(sqlite_text(row,1),name))
+      next(sqlite_next(db,row)) yield row in
+    if !row.ok then none with {error=row.error} else if row.done then none with {error=sq_error(concat("no table ",name))} else
+    let sql=sqlite_text(row,4) in let n=len(sql) in
+    let tail=loop(i=n) while i>0 && (sq_blank(sq_byte(sql,i-1)) || sq_byte(sql,i-1)==59) next(i-1) yield i in
+    if tail>=5 && sq_same(str_slice(sql,0,tail),tail-5,"ROWID") then none with {error=sq_error("WITHOUT ROWID tables are not supported")} else
+    let parts=sq_columns(sql) in
+    SqliteTable {ok=true,error=sq_none(),name=str_slice(name,0,len(name)),root=sqlite_int(row,3),columns=parts.names,key=parts.key,sql=sql}
+private fn sq_hex(borrow bytes:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..2*n) (let b=sq_byte(bytes,i/2) in let d=if i%2==0 then b/16 else b%16 in u8(if d<10 then 48+d else 87+d))
+private fn sq_value(borrow row:SqliteRow,column:i64) -> Arr u8 _
+  = let kind=sqlite_kind(row,column) in
+    if kind==1 then int_text(sqlite_int(row,column)) else if kind==3 then json_quote(sqlite_text(row,column)) else if kind==4 then concat("\"",sq_hex(sqlite_text(row,column)),"\"") else
+    if kind==2 then (let shown=json_value_float(sqlite_float(row,column)) in if shown.ok then json_encode(shown.value) else "null") else "null"
+type SqJson = {row:SqliteRow,out:Arr u8 _,count:i64}
+; A table as a JSON array of objects, at most `limit` rows (all when limit is negative). Blobs are hex texts; a float JSON cannot hold is null.
+fn sqlite_json(borrow db:SqliteDb,borrow table:SqliteTable,limit:i64) -> JsonResult
+  = let failed=JsonResult {ok=false,value=json_none().value,error=sq_none()} in
+    if !db.ok then failed with {error=db.error} else if !table.ok then failed with {error=table.error} else
+    let width=len(table.columns) in
+    let s=loop(s=SqJson {row=sqlite_next(db,sqlite_rows(db,table)),out="[",count=0}) while s.row.ok && !s.row.done && (limit<0 || s.count<limit)
+      next(let object=loop(i=0,out="{") while i<width next(i+1,concat(out,if i==0 then "" else ",",json_quote(sq_text_at(table.columns,i)),":",sq_value(s.row,i))) yield concat(out,"}") in
+        SqJson {row=sqlite_next(db,s.row),out=concat(s.out,if s.count==0 then "" else ",",object),count=s.count+1}) yield s in
+    if !s.row.ok then failed with {error=s.row.error} else json_parse(concat(s.out,"]"))
+private fn sq_no_names() -> Arr Arr u8 _ _ = arr(i in 0..0) ""
+private fn sq_text_at(borrow names:Arr Arr u8 _ n,i:i64) -> Arr u8 _ = if i>=0 && i<n then str_slice(names[i],0,len(names[i])) else ""

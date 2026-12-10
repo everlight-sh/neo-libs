@@ -1,0 +1,64 @@
+import "pkg:redis" as rd
+import "std:socket_transport"
+import "std:strings"
+import "std:io"
+; redis_client PORT: a conversation with the peer in test_redis.py (or a real
+; server). Prints one line per check that fails, then "redis OK" or "redis FAILED".
+private fn expect(borrow name:Arr u8 _,fine:bool) -> Arr u8 _ = if fine then "" else concat(name,"\n")
+private fn words(borrow line:Arr u8 n) -> Arr Arr u8 _ _
+  = let count=loop(i=0,count=1) while i<n next(i+1,if str_byte(line,i)==32 then count+1 else count) yield count in
+    arr(k in 0..(if count>0 then count else 0)) (let from=loop(i=0,seen=0,from=0) while seen<k && i<n next(i+1,if str_byte(line,i)==32 then seen+1 else seen,if str_byte(line,i)==32 then i+1 else from) yield from in
+      let to=loop(i=from) while i<n && str_byte(line,i)!=32 next(i+1) yield i in str_slice(line,from,to))
+effect fn main(port:i64) -> unit
+  = using cancellation=new_cancellation() in let deadline=deadline_after(20000) in
+    using socket=tcp_connect_ipv4("127.0.0.1",port,deadline.value) in let status=socket_status(socket) in check status.ok in
+    using arena=new_arena(4) in let cancel_ref=adopt(cancellation,arena) in let socket_ref=adopt(socket,arena) in
+    let t=deadline.value in
+    let c=rd::redis_connection(http_plain_transport(socket_ref,cancel_ref)) in
+    let ping=rd::redis_ping(c,t) in let a=expect("ping",ping.ok && rd::redis_kind(ping.value)==2 && str_equal(rd::redis_text(ping.value),"PONG")) in
+    let denied=rd::redis_get(ping.connection,"locked",t) in
+    let b=expect("server error keeps the connection",!denied.ok && denied.error.code==1 && str_starts(denied.error.message,"NOAUTH") && rd::redis_ok(denied.connection)) in
+    let auth=rd::redis_auth(denied.connection,"app","secret",t) in let b2=expect("auth",auth.ok) in
+    let binary=arr(i in 0..300) u8(bit_and(i*7,255)) in
+    let set=rd::redis_set(auth.connection,"k\r\n1",binary,t) in let got=rd::redis_get(set.connection,"k\r\n1",t) in
+    let d=expect("binary value",set.ok && got.ok && rd::redis_kind(got.value)==5 && str_equal(rd::redis_text(got.value),binary)) in
+    let missing=rd::redis_get(got.connection,"absent",t) in let e=expect("null",missing.ok && rd::redis_is_null(missing.value) && len(rd::redis_text(missing.value))==0) in
+    let empty=rd::redis_set(missing.connection,"empty","",t) in let empty_got=rd::redis_get(empty.connection,"empty",t) in
+    let f=expect("empty text is not null",empty_got.ok && !rd::redis_is_null(empty_got.value) && rd::redis_kind(empty_got.value)==5) in
+    let one=rd::redis_incr_by(empty_got.connection,"n",5,t) in let two=rd::redis_incr_by(one.connection,"n",-12,t) in
+    let g=expect("integers",one.ok && rd::redis_int(one.value).value==5 && two.ok && rd::redis_kind(two.value)==4 && rd::redis_int(two.value).value==-7) in
+    let fresh=rd::redis_set_new(two.connection,"n","x",t) in let h=expect("set when absent",fresh.ok && rd::redis_is_null(fresh.value)) in
+    let h1=rd::redis_hset(fresh.connection,"h","name","neo",t) in let h2=rd::redis_hset(h1.connection,"h","kind","language",t) in
+    let all=rd::redis_hgetall(h2.connection,"h",t) in
+    let i=expect("hash",all.ok && rd::redis_count(all.value)==4 && str_equal(rd::redis_text(rd::redis_field(all.value,"kind")),"language") &&
+      len(rd::redis_text(rd::redis_field(all.value,"none")))==0 && str_equal(rd::redis_text(rd::redis_item(all.value,0)),"name")) in
+    ; A pipeline: three commands sent, then three replies.
+    let p1=rd::redis_send(all.connection,words("SET p 1"),t) in let p2=rd::redis_send(p1,words("INCRBY p 41"),t) in let p3=rd::redis_send(p2,words("GET p"),t) in
+    let r1=rd::redis_receive(p3,t) in let r2=rd::redis_receive(r1.connection,t) in let r3=rd::redis_receive(r2.connection,t) in
+    let j=expect("pipeline",r1.ok && r2.ok && rd::redis_int(r2.value).value==42 && r3.ok && str_equal(rd::redis_text(r3.value),"42") && rd::redis_int(r3.value).value==42) in
+    ; Nested arrays, sent a byte at a time by the peer.
+    let nested=rd::redis_command(r3.connection,words("TEST nested"),t) in let inner=rd::redis_item(rd::redis_item(nested.value,2),1) in
+    let k=expect("nested",nested.ok && rd::redis_count(nested.value)==4 && rd::redis_int(rd::redis_item(nested.value,0)).value==1 &&
+      str_equal(rd::redis_text(rd::redis_item(nested.value,1)),"two") && rd::redis_count(rd::redis_item(nested.value,2))==2 &&
+      rd::redis_count(inner)==2 && str_equal(rd::redis_text(rd::redis_item(inner,1)),"deep\r\n") && rd::redis_is_null(rd::redis_item(nested.value,3)) &&
+      rd::redis_kind(rd::redis_item(nested.value,9))==0) in
+    let big=rd::redis_command(nested.connection,words("TEST big"),t) in let text=rd::redis_text(big.value) in
+    let l=expect("large value",big.ok && len(text)==3000000 && str_byte(text,0)==97 && str_byte(text,2999999)==122) in
+    ; RESP3 after HELLO 3.
+    let hello=rd::redis_hello3(big.connection,t) in
+    let m=expect("hello map",hello.ok && rd::redis_kind(hello.value)==7 && rd::redis_int(rd::redis_field(hello.value,"proto")).value==3) in
+    let typed=rd::redis_command(hello.connection,words("TEST resp3"),t) in
+    let n=expect("resp3 values",typed.ok && rd::redis_count(typed.value)==6 && rd::redis_kind(rd::redis_item(typed.value,0))==9 && str_equal(rd::redis_text(rd::redis_item(typed.value,0)),"t") &&
+      rd::redis_kind(rd::redis_item(typed.value,1))==8 && str_equal(rd::redis_text(rd::redis_item(typed.value,1)),"3.25") && rd::redis_is_null(rd::redis_item(typed.value,2)) &&
+      rd::redis_kind(rd::redis_item(typed.value,3))==10 && rd::redis_count(rd::redis_item(typed.value,3))==2 && rd::redis_kind(rd::redis_item(typed.value,4))==12 &&
+      str_equal(rd::redis_text(rd::redis_item(typed.value,5)),"txt:note")) in
+    ; A subscription: the confirmation, then two messages the server pushes.
+    let sub=rd::redis_subscribe(typed.connection,"news",t) in let first=rd::redis_receive(sub.connection,t) in let second=rd::redis_receive(first.connection,t) in
+    let o=expect("subscription",sub.ok && str_equal(rd::redis_text(rd::redis_item(sub.value,0)),"subscribe") && first.ok && rd::redis_kind(first.value)==11 &&
+      str_equal(rd::redis_text(rd::redis_item(first.value,2)),"one") && second.ok && str_equal(rd::redis_text(rd::redis_item(second.value,2)),"two")) in
+    ; What is not RESP ends the connection; nothing is sent on it afterwards.
+    let bad=rd::redis_command(second.connection,words("TEST garbage"),t) in let after=rd::redis_ping(bad.connection,t) in
+    let p=expect("malformed reply",!bad.ok && bad.error.code==71 && !rd::redis_ok(bad.connection) && !after.ok && after.error.code==71) in
+    let q=expect("encode",str_equal(rd::redis_encode(words("GET k")),"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")) in
+    let failed=concat(a,b,b2,d,e,f,g,h,i,j,k,l,m,n,o,p,q) in
+    let printed=print_out(if len(failed)==0 then "redis OK\n" else concat(failed,"redis FAILED\n")) in noop()

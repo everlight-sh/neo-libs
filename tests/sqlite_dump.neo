@@ -1,0 +1,24 @@
+import "pkg:sqlite" as sq
+import "std:json"
+import "std:strings"
+import "std:io"
+; sqlite_dump FILE [ROWID...]: every table of a database as JSON, one line
+; each ("name columns rows"), then for each ROWID the row of table "t" with
+; that rowid, or "none". An unreadable file prints "error MESSAGE".
+private fn list(borrow names:Arr Arr u8 _ n) -> Arr u8 _
+  = loop(i=0,out="[") while i<n next(i+1,check i>=0 in concat(out,if i==0 then "" else ",",json_quote(names[i]))) yield concat(out,"]")
+private fn found(borrow db:sq::SqliteDb,borrow table:sq::SqliteTable,rowid:i64) -> Arr u8 _
+  = let row=sq::sqlite_find(db,table,rowid) in
+    if !row.ok then concat("error ",row.error.message,"\n") else if row.done then "none\n" else
+    concat(int_text(sq::sqlite_rowid(row))," ",int_text(sq::sqlite_columns(row))," ",int_text(sq::sqlite_kind(row,1))," ",int_text(len(sq::sqlite_text(row,1)))," ",int_text(sq::sqlite_int(row,2)),"\n")
+effect(fs,env) fn main() -> unit
+  = let path=cli_arg(1) in let data=fs_read(path.value) in let db=sq::sqlite_open(data.value) in
+    let listed=sq::sqlite_tables(db) in let tables=listed.names in
+    let dumped=loop(i=0,out="") while i<len(tables)
+      next(i+1,check i>=0 in let table=sq::sqlite_table(db,tables[i]) in let rows=sq::sqlite_json(db,table,-1) in
+        concat(out,json_quote(tables[i])," ",if table.ok then list(table.columns) else concat("error ",table.error.message)," ",
+          if rows.ok then json_encode(rows.value) else concat("error ",rows.error.message),"\n")) yield out in
+    let t=sq::sqlite_table(db,"t") in
+    let finds=loop(i=2,out="") while i<cli_count() next(i+1,let word=cli_arg(i) in let rowid=int_parse(word.value) in concat(out,found(db,t,rowid.value))) yield out in
+    let missing=sq::sqlite_table(db,"no_such_table") in
+    let printed=print_out(if !db.ok then concat("error ",db.error.message,"\n") else if !listed.ok then concat("error ",listed.error.message,"\n") else concat(dumped,finds,if missing.ok then "missing table found\n" else "")) in noop()
