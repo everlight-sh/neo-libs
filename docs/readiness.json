@@ -68,13 +68,14 @@
     {
       "id": "provider-coverage",
       "status": "implemented-profile",
-      "profile": "Responses, Messages and chat completion streams with reusable HTTP/1.1 TLS sessions and caller-driven HTTP/2. Realtime over WebSocket. Local peer tests only",
+      "profile": "Responses with optional text batching, Messages and chat completion streams with reusable HTTP/1.1 TLS sessions and caller-driven HTTP/2. Realtime over WebSocket. Local peer tests only",
       "sources": [
         "providers/src/session.neo",
         "providers/src/lib.neo"
       ],
       "tests": [
         "tests/test_stream_session.py",
+        "tests/test_provider_batch.py",
         "tests/test_protocols.py",
         "tests/test_providers_more.py",
         "tests/test_provider_h2.py"
