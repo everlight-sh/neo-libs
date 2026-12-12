@@ -39,8 +39,8 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | Package | Implemented profile | Main limitations |
 |---|---|---|
 | `jsonrpc` | JSON-RPC 2.0 envelopes, typed results/errors, duplicate-key rejection | No batch client |
-| `mcp` | Initialization, tools, ping and notifications over stdio and Streamable HTTP, bounded stdio pipelines, resumable HTTP event responses and bearer token replacement | No unsolicited GET feed, automatic login or general multiplexing |
-| `providers` | Streaming decoders with one event vocabulary for OpenAI Responses, Anthropic Messages (text, tool use, thinking blocks kept with their signatures) and OpenAI-style chat completions; request, tool-result and continuation builders; HTTP/1.1 driver and caller-driven HTTP/2 streaming for all three | No non-streaming calls, no retries or fallbacks, no citations, no server-tool result handling; realtime sessions are in `realtime` |
+| `mcp` | [Native stdio tools server](docs/STREAMING.md) and client initialization, tools, ping and notifications over stdio and Streamable HTTP, bounded stdio pipelines, resumable HTTP event responses and bearer token replacement | No unsolicited GET feed, automatic login or general multiplexing |
+| `providers` | Streaming decoders with one event vocabulary for OpenAI Responses, Anthropic Messages (text, tool use, thinking blocks kept with their signatures) and OpenAI-style chat completions; request, tool-result and continuation builders; [Reusable HTTP/1.1 sessions](docs/STREAMING.md) and caller-driven HTTP/2 streaming for all three | No non-streaming calls, no retries or fallbacks, no citations, no server-tool result handling; realtime sessions are in `realtime` |
 | `realtime` | Realtime model sessions over WebSocket (the OpenAI Realtime event protocol, current and beta event names): session set-up, audio in and out, transcripts, function calls released only when their response completed, interruption (cancel and truncate), bounded PCM queues, paced ticks, reconnect generations and orderly close; pure decoder and builders plus transport calls | Tested against a local peer only, not the live service; no WebRTC or SIP transport, caller owns devices and tick scheduling |
 | `websocket` | Client upgrade and server handshake (request parsing, 101 answer, refusals, subprotocol choice), live TCP/TLS transport callbacks on both sides, a hub that serves many clients of one plain TCP listener from one task (non-blocking, per-client queues, slow clients closed), masking, fragmentation, control frames, automatic pong/close, bounded messages | Optional permessage-deflate requires explicit negotiation with both contexts reset. The hub is plain TCP only (TLS per connection through the transport calls, or a terminating proxy) |
 | `http-client` | Origin-keyed bounded HTTP/1.1 keep-alive pool bookkeeping | Caller owns actual sockets, deadlines and eviction cleanup |
@@ -72,7 +72,7 @@ See [API/profile notes](docs/API.md) and the [readiness matrix](docs/readiness.j
 
 ## Using a package
 
-With Neo 0.2.22, select a package from the v0.5.0 snapshot in your
+With Neo 0.2.22, select a package from the v0.6.0 snapshot in your
 application’s `neo.toml`. The tag identifies the collection. Each package
 has its own version.
 
@@ -82,7 +82,7 @@ name="my-app"
 version="0.1.0"
 entry="src/main.neo"
 [dependencies]
-websocket={registry="https://github.com/everlight-sh/neo-libs.git",tag="v0.5.0",version="0.1.0"}
+websocket={registry="https://github.com/everlight-sh/neo-libs.git",tag="v0.6.0",version="0.1.0"}
 ```
 
 Run `neo pkg fetch` to download the snapshot, then `neo pkg lock` and

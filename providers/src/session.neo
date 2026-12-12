@@ -1,0 +1,42 @@
+import "std:https_client"
+import "std:dns"
+import "std:option"
+; One sequential HTTP/1.1 origin. The owner keeps the arena, trust roots and
+; cancellation alive. No POST is retried once the transport is handed out.
+sealed type ProviderSession = {host:Arr u8 _,port:i64,idle_ms:i64,last:i64,opened:i64,owner:i64,
+  connection:Option<TLSHTTPCapture>,ok:bool,error:Error}
+fn provider_session(host:Arr u8 _,port:i64,idle_ms:i64)->ProviderSession
+  = ProviderSession {host=host,port=port,idle_ms=idle_ms,last=0,opened=0,owner=0,
+      connection=None::<TLSHTTPCapture>(),ok=false,error=no_error()}
+effect(fs,net,process) fn provider_disconnect(move state:ProviderSession)->ProviderSession
+  = let closed=match state.connection {None => noop(),Some(link) =>
+      let end=ref_release(link.session) in ref_release(link.socket)} in
+    state with {connection=None::<TLSHTTPCapture>(),ok=false,last=0,owner=0}
+private effect(net,process) fn provider_idle(link:TLSHTTPCapture)->bool
+  = if !ref_live(link.socket) || !ref_live(link.session) then false else
+    let ready=socket_wait_ready(borrow_ref(link.socket),1,0) in ready.ok && ready.value==0
+private effect(fs,net,time,process) fn provider_open(arena:Arena,move state:ProviderSession,roots:Arr Certificate _,
+    deadline:i64,stop:Cancellation)->ProviderSession
+  = if is_cancelled(stop) then state with {error=Error {code=125,message="cancelled",position=0}} else
+    let address=if str_equal(state.host,"localhost") then bytes_ok(net_address("127.0.0.1")) else dns_lookup_any_cancel(state.host,deadline,stop) in
+    if !address.ok then state with {error=address.error} else
+    using socket=tcp_connect_address_cancel(address.value,state.port,deadline,stop) in
+    let status=socket_status(socket) in if !status.ok then state with {error=status.error} else
+    let sock=adopt(socket,arena) in using tls=tls_connect_cancel(borrow_ref(sock),state.host,roots,deadline,stop) in
+    let secure=tls_status(tls) in if !secure.ok then (let closed=ref_release(sock) in state with {error=secure.error}) else
+    let link=TLSHTTPCapture {socket=sock,session=adopt(tls,arena)} in
+    state with {ok=true,error=no_error(),opened=state.opened+1,owner=cancellation_identity(stop),
+      last=monotonic_ms().value,connection=Some(link)}
+; A readable idle socket can contain EOF, close_notify or unsolicited bytes.
+; Retire it before writing. A close racing the POST is reported to the caller.
+effect(fs,net,time,process) fn provider_prepare(arena:Arena,move state:ProviderSession,roots:Arr Certificate _,
+    deadline:i64,stop:Cancellation)->ProviderSession
+  = let now=monotonic_ms().value in
+    let live=state.ok && state.owner==cancellation_identity(stop) && !is_cancelled(stop) &&
+      now>=state.last && now-state.last<state.idle_ms && now<deadline &&
+      match state.connection {None => false,Some(link) => provider_idle(link)} in
+    if live then state else let closed=provider_disconnect(state) in
+    if now>=deadline then closed with {error=Error {code=110,message="connect deadline",position=0}} else
+    provider_open(arena,closed,roots,deadline,stop)
+effect(fs,net,time,process) fn provider_return(move state:ProviderSession,reusable:bool)->ProviderSession
+  = if !reusable || !state.ok then provider_disconnect(state) else state with {last=monotonic_ms().value}

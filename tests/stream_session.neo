@@ -1,0 +1,35 @@
+import "pkg:providers" as p
+import "pkg:mcp" as m
+import "std:arena"
+import "std:vec"
+import "std:https_client"
+import "std:fs"
+import "std:io"
+import "std:json"
+private effect(fs) fn call(name:Arr u8 _,args:Json)->BytesResult
+  = let v=json_text(json_get(args,"value").value) in
+    if !v.ok then bytes_error(-32602,"value must be text",0) else
+    bytes_ok(concat("{\"content\":[{\"type\":\"text\",\"text\":",json_quote(v.value),"}]}"))
+private effect(fs,net,time,process) fn once(arena:Arena,move state:p::ProviderSession,roots:Arr Certificate _,stop:Cancellation)->p::ProviderSession
+  = let deadline=deadline_after(5000).value in
+    let s=p::provider_prepare(arena,state,roots,deadline,stop) in
+    match s.connection {None=>let log=print_out(concat("connect ",s.error.message,"\n")) in s,Some(link)=>
+      let io=http_tls_transport(link.socket,link.session) in
+      let start=p::responses_http_start_keepalive(io,"localhost","/","{}",arr(i in 0..0) HttpHeader {name="",value=""},deadline) in
+      let read=loop(h=start) while h.ok && !h.done next(p::responses_http_read(h,deadline)) yield h in
+      let h=p::responses_http_finish(read,deadline) in
+      let reusable=p::responses_http_reusable(h) in
+      let log=print_out(concat(int_text(s.opened),if h.ok then " ok" else " failed",if reusable then " keep\n" else " close\n")) in
+      p::provider_return(s,h.ok && reusable)}
+effect(fs,env,net,time,process) fn main()->unit
+  = if str_equal(cli_arg(1).value,"mcp") then (
+      let tools=json_parse("[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]").value in
+      let served=m::mcp_serve_stdio(tools,function(call)) in check served in noop()) else
+    using arena=new_arena(2) in using stop=new_cancellation() in
+    let root=fs_read(cli_arg(2).value) in let roots=arr(i in 0..1) x509_parse(root.value) in
+    let initial=p::provider_session("localhost",int_parse(cli_arg(1).value).value,30000) in
+    let count=int_parse(cli_arg(3).value).value in
+    let final=loop(i=0,s=initial) while i<count next(i+1,once(arena,s,roots,stop)) yield s in
+    let closed=p::provider_disconnect(final) in let cancelled=cancel(stop) in
+    let blocked=p::provider_prepare(arena,closed,roots,deadline_after(1000).value,stop) in
+    check !blocked.ok && blocked.error.code==125 in noop()

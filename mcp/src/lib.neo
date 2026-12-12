@@ -1,3 +1,4 @@
+import "server.neo"
 import "pkg:jsonrpc" as rpc
 import "std:json"
 import "std:process"

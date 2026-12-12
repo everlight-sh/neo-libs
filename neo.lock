@@ -142,7 +142,7 @@
       },
       "name": "neo-mcp",
       "path": "mcp",
-      "sha256": "2d9fbc5553f5a505f2ba56bc0eb9955b74232fa6f7970ced4867087321511619",
+      "sha256": "411e647c90103623e6cd54ff909db5b5eec3930b35ab82743be31fc51e0e4537",
       "version": "0.1.0"
     },
     "neo-oauth2@0.1.0": {
@@ -178,7 +178,7 @@
       "dependency_paths": {},
       "name": "neo-providers",
       "path": "providers",
-      "sha256": "5a19527374fda2df85752b761b18b457fa4a6d26840dd877ff749b7051efe83f",
+      "sha256": "dfe42888ed5dafd52c0b5c30051110f53f73ce3efa2e09da5b9091ed06f85a12",
       "version": "0.1.0"
     },
     "neo-realtime@0.1.0": {

@@ -1,0 +1,40 @@
+import "pkg:jsonrpc" as envelope
+import "std:json"
+import "std:io"
+; Single-threaded MCP tools peer. The caller supplies the tool list and a local
+; handler. Unknown methods and invalid parameters never reach other processes.
+private type StdioState = {pending:Arr u8 _,phase:i64,done:bool,ok:bool}
+private fn stdio_error(id:Json,code:i64,message:Arr u8 _)->Arr u8 _
+  = concat("{\"jsonrpc\":\"2.0\",\"id\":",json_encode(id),",\"error\":{\"code\":",int_text(code),",\"message\":",json_quote(message),"}}")
+private effect(fs) fn stdio_next(move s:StdioState,tools:Json,invoke:Effect<fs>(Arr u8 _,Json)->BytesResult)->StdioState
+  = let cut=str_find(s.pending,"\n") in
+    if !cut.present then (
+      if len(s.pending)>1048576 then s with {ok=false} else
+      let chunk=file_read_chunk(0,8192) in
+      if !chunk.ok || len(chunk.value)==0 then s with {done=true,ok=chunk.ok && len(s.pending)==0}
+      else s with {pending=concat(s.pending,chunk.value)}) else
+    if cut.value>1048576 then s with {ok=false} else
+    let line=str_trim(str_slice(s.pending,0,cut.value)) in
+    let next_state=s with {pending=str_slice(s.pending,cut.value+1,len(s.pending))} in
+    let msg=envelope::rpc_decode(line) in let method=msg.method in let id=msg.id in
+    if len(line)==0 || msg.kind==2 then next_state with {phase=if msg.kind==2 && s.phase==1 && str_equal(method,"notifications/initialized") then 2 else s.phase} else
+    let init=str_equal(method,"initialize") && s.phase==0 in
+    let name=json_text(json_get(msg.params,"name").value) in let args=json_get(msg.params,"arguments") in
+    let found=loop(i=0,yes=false) while !yes && i<json_array_len(tools) next(i+1,
+      str_equal(json_text(json_get(json_array_get(tools,i).value,"name").value).value,name.value)) yield yes in
+    let result=if msg.kind!=1 then bytes_error(-32600,"invalid request",0) else
+      if init then bytes_ok("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"neo-tools\",\"version\":\"0.1.0\"}}") else
+      if str_equal(method,"ping") then bytes_ok("{}") else
+      if s.phase!=2 then bytes_error(-32600,"not initialized",0) else
+      if str_equal(method,"tools/list") then bytes_ok(concat("{\"tools\":",json_encode(tools),"}")) else
+      if !str_equal(method,"tools/call") then bytes_error(-32601,"method not found",0) else
+      if !found || !name.ok || !json_object_unique(msg.params) || args.present && (args.value.kind!=6 || !json_object_unique(args.value))
+        then bytes_error(-32602,"invalid tool parameters",0) else
+      invoke(name.value,if args.present then args.value else json_parse("{}").value) in
+    let parsed=json_parse(result.value) in
+    let wire=if result.ok && (!parsed.ok || parsed.value.kind!=6) then stdio_error(id,-32603,"invalid tool result") else
+      if result.ok then envelope::rpc_result(id,parsed.value).value else stdio_error(id,result.error.code,result.error.message) in
+    let sent=print_out(concat(json_compact(wire),"\n")) in next_state with {ok=sent.ok,phase=if init && result.ok then 1 else s.phase}
+effect(fs) fn mcp_serve_stdio(tools:Json,invoke:Effect<fs>(Arr u8 _,Json)->BytesResult)->bool
+  = if tools.kind!=5 then false else
+    loop(s=StdioState {pending="",phase=0,done=false,ok=true}) while !s.done && s.ok next(stdio_next(s,tools,invoke)) yield s.ok

@@ -1,0 +1,28 @@
+import "pkg:providers" as p
+import "std:buffer"
+import "std:io"
+import "std:sse"
+import "std:vec"
+type Replay = {decoder:p::Responses,bytes:i64,done:bool}
+private effect(process) fn accept(move r:Replay,event:SSEEvent,out:Buffer)->Replay
+  = let fed=p::responses_event(r.decoder,event) in check fed.ok && !r.done in
+    loop(j=0,s=Replay {decoder=fed.state,bytes=r.bytes,done=false}) while j<vec_len(fed.events)
+      next(j+1,match vec_get(fed.events,j) {None=>s,Some(e)=>
+        if str_equal(e.kind,"completed") then s with {done=true} else
+        if !str_equal(e.kind,"text") then s else
+        let w=buffer_write(out,s.bytes,e.text) in check w.ok in s with {bytes=s.bytes+len(e.text)}}) yield s
+type Cursor = {sse:SSE,state:Replay}
+private effect(process) fn feed(move c:Cursor,bytes:Arr u8 _,out:Buffer)->Cursor
+  = let chunk=sse_feed(c.sse,bytes,1048576) in check chunk.ok in
+    let state=loop(j=0,r=c.state) while j<vec_len(chunk.events) next(j+1,
+      match vec_get(chunk.events,j) {None=>r,Some(e)=>accept(r,e,out)}) yield r in
+    Cursor {sse=chunk.state,state=state}
+private effect(process) fn once(raw:Arr u8 _,out:Buffer)->Arr u8 _
+  = let start=Replay {decoder=p::responses_new(),bytes=0,done=false} in
+    let final=loop(i=0,c=Cursor {sse=sse_new(),state=start}) while i<len(raw) next(
+      i+4096,feed(c,str_slice(raw,i,if i+4096<len(raw) then i+4096 else len(raw)),out)) yield c.state in
+    check final.done in buffer_read(out,0,final.bytes).value
+effect(fs,env,process) fn main()->unit
+  = let raw=file_read(0,4194304) in let rounds=int_parse(cli_arg(1).value).value in
+    using out=buffer_new(1048576) in
+    loop(i=0) while i<rounds next(let answer=once(raw.value,out) in let sent=print_out(answer) in check sent.ok in i+1) yield noop()

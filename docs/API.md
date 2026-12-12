@@ -20,6 +20,8 @@ connection pool does not own or silently retry side-effecting requests.
 
 ## MCP and provider streaming
 
+See [reusable TLS sessions, early tool hints and the native stdio server](STREAMING.md).
+
 `mcp_process_transport`, `mcp_new`, `mcp_initialize`, `mcp_tools_list`, and
 `mcp_tools_call` implement sequential stdio RPC. Each operation returns its
 updated client state and an explicit success/error result. JSON null is a valid

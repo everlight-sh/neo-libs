@@ -1,3 +1,4 @@
+import "session.neo"
 import "std:http2"
 import "std:http_client"
 import "std:json"
@@ -6,7 +7,7 @@ import "std:vec"
 
 ; OpenAI Responses text/function-call profile. Opaque completed output items
 ; (including encrypted reasoning) are preserved for stateless continuation.
-; No network, credentials, model choice or application policy lives here.
+; The decoder is independent of the optional session transport and application policy.
 type ProviderCall = { index:i64,item:Arr u8 _,id:Arr u8 _,name:Arr u8 _,arguments:Arr u8 _,done:bool }
 type ProviderEvent = { kind:Arr u8 _,text:Arr u8 _,call:ProviderCall,value:Json }
 ; quick: the members a text delta needs (type, sequence_number, delta), read in one pass over the event without building a document.
@@ -73,7 +74,17 @@ fn responses_event(move state:Responses,event:SSEEvent) -> ProviderFeed
         provider_event(current with { calls=vec_set(current.calls,slot,changed) },"tool_delta",text.value,changed,json_value_null()) else
     if str_equal(kind.value,"response.output_item.done") then
       let item=json_get(doc,"item").value in if item.kind!=6 || vec_len(current.items)>=128 then provider_error(current,27,"invalid or excessive completed items") else
-      provider_event(current with { items=vec_push(current.items,item) },"item_done","",empty,item) else
+      ; A pre-completion hint only for explicitly authorized, side-effect-free
+      ; work. tool_ready still requires successful response.completed.
+      let item_id=json_text(json_get(item,"id").value).value in
+      let index=json_int(json_get(doc,"output_index").value) in
+      let call=provider_at(current.calls,provider_find(current.calls,index.value,item_id)) in
+      let match_call=index.ok && call.done && json_object_unique(doc) && json_object_unique(item) && str_equal(json_text(json_get(item,"type").value).value,"function_call") &&
+        str_equal(json_text(json_get(item,"status").value).value,"completed") &&
+        str_equal(json_text(json_get(item,"call_id").value).value,call.id) &&
+        str_equal(json_text(json_get(item,"name").value).value,call.name) &&
+        str_equal(json_text(json_get(item,"arguments").value).value,call.arguments) in
+      provider_event(current with { items=vec_push(current.items,item) },"item_done","",if match_call then call else empty,item) else
     if str_equal(kind.value,"response.completed") then
       let response=json_get(doc,"response").value in let id=json_text(json_get(response,"id").value) in
       let status=json_text(json_get(response,"status").value) in
@@ -130,7 +141,12 @@ effect(net,time,process) fn responses_http_start<C>(io:HttpIO<C>,host:Arr u8 _,p
 effect(net,time,process) fn responses_http_start_keepalive<C>(io:HttpIO<C>,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ResponsesHTTP<C>
   = responses_http_begin(io,host,path,body,headers,deadline,true)
 effect(net,time,process) fn responses_http_finish<C>(move state:ResponsesHTTP<C>,deadline:i64) -> ResponsesHTTP<C>
-  = if !state.done then state else let io=state.io in state with { reader=provider_drain(io,state.reader,deadline) }
+  = if !state.done then state else let io=state.io in
+    let reader=provider_drain(io,state.reader,deadline) in
+    if !state.ok then state with {reader=reader} else
+    if !reader.ok then state with {reader=reader,ok=false,error=reader.error} else
+    if !reader.done then state with {reader=reader,ok=false,error=Error {code=27,message="provider drain limit",position=0}} else
+    state with {reader=reader}
 fn responses_http_reusable<C>(borrow state:ResponsesHTTP<C>) -> bool = state.done && http_reader_reusable(state.reader)
 private fn responses_http_events<C>(move state:ResponsesHTTP<C>,events:Vec<SSEEvent>) -> ResponsesHTTP<C>
   = loop(i=0,state=state) while state.ok && i<vec_len(events) next(i+1,
@@ -463,7 +479,12 @@ effect(net,time,process) fn provider_http_start<C>(io:HttpIO<C>,provider:i64,hos
 effect(net,time,process) fn provider_http_start_keepalive<C>(io:HttpIO<C>,provider:i64,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h,deadline:i64) -> ProviderHTTP<C>
   = provider_http_begin(io,provider,host,path,body,headers,deadline,true)
 effect(net,time,process) fn provider_http_finish<C>(move state:ProviderHTTP<C>,deadline:i64) -> ProviderHTTP<C>
-  = if !state.done then state else let io=state.io in state with { reader=provider_drain(io,state.reader,deadline) }
+  = if !state.done then state else let io=state.io in
+    let reader=provider_drain(io,state.reader,deadline) in
+    if !state.ok then state with {reader=reader} else
+    if !reader.ok then state with {reader=reader,ok=false,error=reader.error} else
+    if !reader.done then state with {reader=reader,ok=false,error=Error {code=27,message="provider drain limit",position=0}} else
+    state with {reader=reader}
 fn provider_http_reusable<C>(borrow state:ProviderHTTP<C>) -> bool = state.done && http_reader_reusable(state.reader)
 private fn provider_http_merge(move out:Vec<ProviderEvent>,move more:Vec<ProviderEvent>) -> Vec<ProviderEvent>
   = if vec_len(out)==0 then more else loop(j=0,out=out) while j<vec_len(more) next(j+1,match vec_get(more,j) { None => out,Some(e) => vec_push(out,e) }) yield out
