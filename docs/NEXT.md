@@ -1,6 +1,6 @@
-# Development profiles after v0.4.0
+# neo-libs v0.5.0 profiles
 
-Use the companion Neo development compiler for the ownership fix when passing
+Use Neo 0.2.22 for the ownership fix when passing
 records and derived fields to one call. Run `neo pkg verify` at the root.
 
 ## Audio and realtime
@@ -72,7 +72,7 @@ database and authentication profiles.
 
 ## Verification
 
-Run from the repository root with the development compiler on PATH.
+Run from the repository root with Neo 0.2.22 on PATH.
 The Go peer is optional and needs the modules pinned in its directory.
 
 ```sh

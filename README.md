@@ -6,8 +6,8 @@ ownership model, buffers, reactor, TLS, crypto and OS I/O come from the Neo
 compiler and its standard library.
 
 Each top-level directory with a `neo.toml` is one package. The packages are
-plain source: there is no registry, no runtime package loader and no native
-protocol dependency.
+plain source. Neo can use this repository as a tagged registry snapshot or
+read packages from a local checkout. Protocols compile into the application.
 
 ## Status
 
@@ -71,8 +71,9 @@ See [API/profile notes](docs/API.md) and the [readiness matrix](docs/readiness.j
 
 ## Using a package
 
-Packages are consumed as path dependencies. A consumer names the package
-directory and an exact version in its own `neo.toml`:
+With Neo 0.2.22, select a package from the v0.5.0 snapshot in your
+application’s `neo.toml`. The tag identifies the collection. Each package
+has its own version.
 
 ```toml
 [package]
@@ -80,15 +81,17 @@ name="my-app"
 version="0.1.0"
 entry="src/main.neo"
 [dependencies]
-websocket={path="../neo-libs/websocket",version="0.1.0"}
+websocket={registry="https://github.com/everlight-sh/neo-libs.git",tag="v0.5.0",version="0.1.0"}
 ```
 
-and imports it by that dependency name, for example
-`import "pkg:websocket" as ws`.
+Run `neo pkg fetch` to download the snapshot, then `neo pkg lock` and
+`neo pkg verify`. Import it with `import "pkg:websocket" as ws`.
+For a local checkout, use
+`websocket={path="../neo-libs/websocket",version="0.1.0"}` and skip the fetch.
 
 `neo pkg lock` writes `neo.lock`, which records each dependency's name, version,
 path and the SHA-256 of its Neo sources and manifest. Dependencies are therefore
-locked by content: `neo pkg verify` fails when a dependency's source no longer
+locked by content. `neo pkg verify` fails when a dependency's source no longer
 matches the lock. Review and commit `neo.lock`. `neo pkg vendor` copies the
 locked sources into the consumer so that it no longer needs the original paths.
 
@@ -116,7 +119,7 @@ are experimental and have not had an independent security audit.
 
 ## Build and test
 
-Run from this directory using the companion development build of Neo.
+Run from this directory using Neo 0.2.22.
 It includes the record ownership correction needed for the WebRTC tests.
 The released v0.4.0 source remains available for Neo 0.2.21.
 
