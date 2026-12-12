@@ -8,8 +8,10 @@ import "std:io"
 ; peer, on one kept connection or on a new connection each, and the bytes of
 ; text received. For measuring CPU per request and peak memory from outside.
 type Turn = { text:i64,open:bool,ok:bool }
+; A completed event carries the finish reason in its text field. Count
+; only content deltas, matching the payload measured by the Go peer.
 private fn text_bytes(events:Vec<provider::ProviderEvent>) -> i64
-  = loop(j=0,total=0) while j<vec_len(events) next(j+1,match vec_get(events,j) { None => total,Some(item) => total+len(item.text) }) yield total
+  = loop(j=0,total=0) while j<vec_len(events) next(j+1,match vec_get(events,j) { None => total,Some(item) => if str_equal(item.kind,"text") then total+len(item.text) else total }) yield total
 private effect(fs,net,time,process) fn turn(io:HttpIO<SocketHTTPCapture>,body:Arr u8 _,deadline:i64,keep:bool) -> Turn
   = let started=if keep then provider::provider_http_start_keepalive(io,3,"localhost","/v1/chat/completions",body,provider::chat_headers("test-key"),deadline)
       else provider::provider_http_start(io,3,"localhost","/v1/chat/completions",body,provider::chat_headers("test-key"),deadline) in

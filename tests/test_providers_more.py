@@ -132,6 +132,18 @@ class ProviderStreaming(unittest.TestCase):
         self.assertEqual(self.serve(3,sse([chunk({'content':'Hello'}),chunk({},'stop'),'[DONE]']),check),'created text=Hello completed=stop ok')
         self.assertEqual(self.serve(3,sse([chunk({'content':'Hello'}),chunk({},'stop')]),check),'created text=Hello error 5')
 
+    def test_benchmark_counts_content_bytes_only(self):
+        binary=compile('tests/provider_bench.neo','provider-bench')
+        def chunk(delta,finish=None):
+            return json.dumps({'id':'c1','choices':[{'index':0,'delta':delta,'finish_reason':finish}]})
+        stream=sse([chunk({'reasoning_content':'thinking'}),chunk({'content':'Hi 🌍'}),chunk({},'stop'),'[DONE]'])
+        def handler(c,stop):
+            request(c)
+            c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: '+
+                      str(len(stream)).encode()+b'\r\n\r\n'+stream)
+        with peer(handler) as port:
+            self.assertEqual(run(binary,port,1,'close').strip(),str(len('Hi 🌍'.encode())).encode())
+
     def test_kept_connection_and_refusal_body(self):
         """Several requests on one connection, and a refusal whose body reaches the error."""
         chunk=lambda delta,finish=None:json.dumps({'id':'c1','choices':[{'index':0,'delta':delta,'finish_reason':finish}]})
