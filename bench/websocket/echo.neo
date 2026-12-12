@@ -1,0 +1,17 @@
+import "pkg:websocket" as ws
+import "std:reactor"
+import "std:arena"
+import "std:vec"
+import "std:io"
+private fn echo(move hub:ws::WSHub,event:ws::WSHubEvent)->ws::WSHub
+  = if event.kind!=2 then hub else
+    let sent=ws::websocket_hub_send(hub,event.id,event.opcode,event.payload) in check sent.ok in sent.hub
+effect(fs,net,time,process,env) fn main()->unit
+  = using arena=new_arena(128) in using cancel=new_cancellation() in
+    using listener=tcp_listen("127.0.0.1",int_parse(cli_arg(1).value).value,64) in
+    let deadline=deadline_after(60000).value in
+    let hub=loop(h=ws::websocket_hub(64,65536)) while monotonic_ms().value<deadline next(
+      let turn=ws::websocket_hub_turn(arena,listener,h,deadline,cancel) in check turn.ok in
+      loop(i=0,hub=turn.hub) while i<vec_len(turn.events) next(i+1,match vec_get(turn.events,i) {
+        None => hub,Some(e) => echo(hub,e) }) yield hub) yield h in
+    let closed=ws::websocket_hub_shutdown(hub) in noop()

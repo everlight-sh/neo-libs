@@ -1,0 +1,30 @@
+import "pkg:opus" as op
+import "std:io"
+import "std:arena"
+import "std:strings"
+private fn be32(v:i64)->Arr u8 _ = arr(i in 0..4) u8(bit_and(shift_right(v,(3-i)*8),255))
+private fn word(b:Arr u8 _,at:i64)->i64 = loop(i=0,v=0) while i<4 next(i+1,v*256+str_byte(b,at+i)) yield v
+private effect(fs,process) fn decode(c:op::Opus,b:Arr u8 n,rate:i64,expected:bool)->unit
+  = loop(i=0) while i<n next(
+      check i>=0 && i+8<=n in let size=word(b,i) in check size>=0 && size<=65535 && i+size+8<=n in
+      let code=word(b,i+4) in
+      let got=op::opus_decode(c,str_slice(b,i+8,i+size+8),if size==0 || !expected && code==1 then rate/50 else rate*120/1000,!expected && code==1) in
+      let range=op::opus_range(c) in
+      if !got.ok || expected && range!=code then
+        let log=print_error(concat("decode failed at ",int_text(i)," expected ",int_text(code)," got ",int_text(range),"\n")) in n else
+      let sent=print_out(got.value) in check sent.ok in i+8+size) yield noop()
+private effect(fs,process) fn encode(c:op::Opus,b:Arr u8 n,size:i64)->unit
+  = check size>0 && size<=23040 in
+    loop(i=0) while i<n next(check i+size<=n in
+      let got=op::opus_encode(c,str_slice(b,i,i+size),1276) in check got.ok in let range=op::opus_range(c) in
+      let sent=print_out(concat(be32(len(got.value)),be32(range),got.value)) in check sent.ok in i+size) yield noop()
+private effect(env) fn number(i:i64)->i64 = int_parse(cli_arg(i).value).value
+effect(fs,env,net,process) fn main()->unit
+  = let data=file_read(0,16777216) in check data.ok in let rate=number(2) in let channels=number(3) in
+    using arena=new_arena(8) in
+    if str_equal(cli_arg(1).value,"enc") then
+      (using c=op::opus_encoder(arena,rate,channels,number(5)) in
+       let ready=op::opus_settings(c,number(6),number(7),true,number(8)>0,number(8),number(9)==1) in check ready in
+       encode(c,data.value,number(4)*channels*2)) else
+      using c=op::opus_decoder(arena,rate,channels) in
+      let ready=op::opus_ready(c) in check ready in decode(c,data.value,rate,str_equal(cli_arg(1).value,"check"))

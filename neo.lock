@@ -85,6 +85,7 @@
         "jwt": "neo-jwt@0.1.0",
         "mcp": "neo-mcp@0.1.0",
         "oauth2": "neo-oauth2@0.1.0",
+        "opus": "neo-opus@0.1.0",
         "opus-packet": "neo-opus-packet@0.1.0",
         "providers": "neo-providers@0.1.0",
         "realtime": "neo-realtime@0.1.0",
@@ -111,6 +112,7 @@
         "jwt": "jwt",
         "mcp": "mcp",
         "oauth2": "oauth2",
+        "opus": "opus",
         "opus-packet": "opus-packet",
         "providers": "providers",
         "realtime": "realtime",
@@ -161,6 +163,14 @@
       "name": "neo-opus-packet",
       "path": "opus-packet",
       "sha256": "cf44ae05aacc970cff03b7291a53252c2259d73c144943882d5cbfda63970bcf",
+      "version": "0.1.0"
+    },
+    "neo-opus@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-opus",
+      "path": "opus",
+      "sha256": "3689c6a3dbd79bae32317c7971412fd4820e07cd34ec46be5b1f5c139abfda0a",
       "version": "0.1.0"
     },
     "neo-providers@0.1.0": {
@@ -265,16 +275,24 @@
     },
     "neo-webrtc@0.1.0": {
       "dependencies": {
+        "audio": "neo-audio@0.1.0",
         "ice": "neo-ice@0.1.0",
+        "opus": "neo-opus@0.1.0",
+        "rtp": "neo-rtp@0.1.0",
+        "sdp": "neo-sdp@0.1.0",
         "srtp": "neo-srtp@0.1.0"
       },
       "dependency_paths": {
+        "audio": "../audio",
         "ice": "../ice",
+        "opus": "../opus",
+        "rtp": "../rtp",
+        "sdp": "../sdp",
         "srtp": "../srtp"
       },
       "name": "neo-webrtc",
       "path": "webrtc",
-      "sha256": "35aa04405d0bea168355dd970ed66babf93d06fa323c221fd235348fd5ee5a04",
+      "sha256": "c1cb658664eb0af4ea23b2dbb0a553f22857f926d6e82dcb3b5a6f7fe7b3fea9",
       "version": "0.1.0"
     },
     "neo-websocket@0.1.0": {

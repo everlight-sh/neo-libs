@@ -5,3 +5,7 @@ entry="src/lib.neo"
 [dependencies]
 ice={path="../ice",version="0.1.0"}
 srtp={path="../srtp",version="0.1.0"}
+sdp={path="../sdp",version="0.1.0"}
+rtp={path="../rtp",version="0.1.0"}
+audio={path="../audio",version="0.1.0"}
+opus={path="../opus",version="0.1.0"}

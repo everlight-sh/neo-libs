@@ -24,10 +24,10 @@ a test program under `tests/`; `document-store` has none in this repository.
   profile), and the media and transport-security primitives `audio`, `rtp`,
   `opus-packet`, `stun` and `srtp`.
 
-The [media and transport profiles](docs/NEXT.md) cover fixed mono codecs,
-one ICE/DTLS component and an ordered data channel. Browser and live voice
-service interoperability remain unverified. The [readiness check](tests/readiness.py)
-deliberately fails `--require full` while these gaps remain.
+The [voice checks](docs/VOICE.md) cover two-way PCMU and Opus between Chrome,
+Firefox and Safari on one machine. Live service and wide-area interoperability
+remain unverified. See [media profiles](docs/NEXT.md) and the
+[readiness check](tests/readiness.py) for limits.
 
 The cryptographic and security-sensitive code here and in the standard library
 is experimental and has not had an independent security audit.
@@ -55,14 +55,15 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | [`oauth2`](oauth2/README.md) | Authorization code, PKCE S256, bound state, OIDC ID token and userinfo, same-origin discovery and token refresh | Caller owns trusted HTTPS transport, credential storage and provider integration |
 | `audio` | PCM16 and G.711 μ-law/A-law, G.722 at 64 kbit/s (bit-exact with a Go reference), resampling between 8, 16, 24 and 48 kHz, frame voice detection, duration/rate and voiced-sample checks, fixed mono Opus SILK and MP3 | Only the profiles in [the codec notes](docs/NEXT.md) |
 | `rtp` | RTP framing, a bounded reorder/loss policy checked against traces recorded from a Go reference implementation, and telephone events (RFC 4733 DTMF) | One source per queue; authenticate before admitting packets |
-| `opus-packet` | RFC 6716 TOC/frame packing validation and sample counts | **No PCM encoder/decoder, SILK/CELT, PLC or FEC** |
+| `opus-packet` | RFC 6716 TOC/frame packing validation and sample counts | Framing only |
+| [`opus`](opus/README.md) | Single-stream fixed-point SILK, hybrid and CELT encoding and decoding, mono/stereo, PLC, FEC and DTX | PCM16 at five supported rates. No container, surround or DRED |
 | `stun` | Binding request, short-term and long-term integrity, fingerprint, IPv4 XOR addresses, any attribute read or written, error codes | IPv4 only; see `ice` and `turn` for the protocols built on it |
 | `srtp` | AES_CM_128_HMAC_SHA1_80 SRTP/SRTCP, KDR=0, one SSRC/direction, replay protection | Keys come from the caller (Neo's `std:dtls` exports them); no MKI or header encryption |
 | `sdp` | Session descriptions: parse and write, audio offers and answers with codec choice, direction and packet time | Audio only in the offer/answer helpers; no bundle or simulcast logic |
 | `sip` | SIP messages, URIs and headers, stream framing, digest authentication (MD5, SHA-256, their -sess forms), RFC 3261 client and server transactions with timers, dialogs, DTMF by INFO; calls placed to and answered from a Go SIP stack over UDP | The caller owns sockets and clocks; no registrar, proxy, TLS/WebSocket transport or forking |
 | `rtcp` | Sender and receiver reports, source descriptions, goodbye, NACK, PLI, FIR and REMB, compound packets, receiver statistics (loss, jitter, round trip); bytes equal to a Go reference | No extended reports, transport-wide feedback or SRTCP (see `srtp`) |
 | `turn` | TURN client over UDP: allocate with long-term credentials, refresh and release, permissions, Send/Data indications, channel binding and channel data; checked against a Go TURN server | UDP to the server only; IPv4; no TCP allocations |
-| `webrtc` | Single-component ICE/DTLS and SRTP key setup, ordered SCTP data channel | One active stream, host signalling and packet delivery. No browser validation |
+| `webrtc` | Single-component ICE/DTLS, SRTP, [browser voice](docs/VOICE.md) with Opus and PCMU, ordered SCTP channel | One audio stream, host signalling and packet delivery. Browser data channels unverified |
 | `ice` | ICE agent as a value: candidates and their SDP lines, pair priorities, connectivity checks, regular nomination, role conflict, peer-reflexive candidates, consent checks; connects to a Go ICE agent in both roles | The caller gathers candidates and owns the socket; no ICE-lite, TCP candidates, trickle signalling helpers or restarts |
 | `html` | WHATWG tokenizer: tags, attributes, comments, doctypes, processing instructions, script data escapes, RCDATA/RAWTEXT/PLAINTEXT, CDATA in foreign content, the full named-reference table; 6,700/6,700 html5lib-tests tokenizer cases that start in the data state | Other initial states are driven by the tree builder, not tested standalone; parse errors are not reported |
 | `dom` | DOM node store; WHATWG tree construction (all insertion modes, adoption agency, foster parenting, SVG/MathML, templates, fragments, parser-time single-select `<selectedcontent>` mirroring): 1,967/1,973 html5lib tree-construction tests from web-platform-tests; CSS selectors (Selectors 4 subset) with querySelector/All, matches and relative :has() selectors, checked against soupsieve; attribute and text mutation | No live selection updates, declarative shadow roots, nested :has() or pseudo-elements; scripted tests need a JS engine |
@@ -187,9 +188,11 @@ OpenSSL, libopus and FFmpeg are independent test peers.
 and empty-root audit.
 
 See [implementation limits and test commands](docs/NEXT.md) for the current
-profiles. Broader codec and network interoperability, live voice workloads
-and independent security review remain open.
+profiles and [WebSocket benchmarks](bench/websocket/README.md) for measured
+echo throughput against Go, Rust and Zig. WAN voice workloads and independent
+security review remain open.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE); each package directory carries the same file.
+[MIT](LICENSE) except for the translated Opus codec, which carries its own
+[licence and patent notices](opus/COPYING) and [source credits](opus/NOTICE).

@@ -27,3 +27,4 @@ dom={path="dom",version="0.1.0"}
 oauth2={path="oauth2",version="0.1.0"}
 jwt={path="jwt",version="0.1.0"}
 webrtc={path="webrtc",version="0.1.0"}
+opus={path="opus",version="0.1.0"}

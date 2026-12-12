@@ -1,0 +1,22 @@
+{
+  "opus": {
+    "source": "tests/opus.neo",
+    "target": "x86_64-pc-linux-gnu",
+    "compiler": "Neo 0.2.22",
+    "opt_level": 3,
+    "undefined_symbols": [],
+    "needed": [],
+    "bytes": 1910424,
+    "sha256": "63cfb6eb9806e92c7467e010089ab846bd25657b26078f52da24fdbabbd58fe8"
+  },
+  "voice": {
+    "source": "tests/voice.neo",
+    "target": "x86_64-pc-linux-gnu",
+    "compiler": "Neo 0.2.22",
+    "opt_level": 3,
+    "undefined_symbols": [],
+    "needed": [],
+    "bytes": 2938632,
+    "sha256": "8ce6375e9c9d6280b9bc4cfddcfd312f906b4ca0218d591757153092a6b04e69"
+  }
+}

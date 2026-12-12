@@ -1,0 +1,48 @@
+; One state per encoder or decoder. Frame sizes are samples per channel.
+resource type Opus = {store:Ref<Buffer>,rate:i64,channels:i64,encoding:bool,valid:bool} drop opus_drop
+private effect(fs,net,process) fn opus_drop(codec:Opus)->unit = ref_release(codec.store)
+private fn rate_ok(rate:i64)->bool = rate==8000 || rate==12000 || rate==16000 || rate==24000 || rate==48000
+private effect(process) fn opus_new(arena:Arena,rate:i64,channels:i64,encoding:bool,application:i64)->Opus
+  = using m=buffer_new(786432) in
+    let ok=buffer_status(m).ok && rate_ok(rate) && (channels==1 || channels==2) &&
+      (!encoding || application==2048 || application==2049 || application==2051) in
+    let code=if !ok then -1 else let init=ox_tables(m) in
+      if encoding then ox_opus_encoder_init(m,655360,425984,rate,channels,application)
+      else ox_opus_decoder_init(m,655360,425984,rate,channels) in
+    Opus {store=adopt(m,arena),rate=rate,channels=channels,encoding=encoding,valid=code==0}
+effect(process) fn opus_encoder(arena:Arena,rate:i64,channels:i64,application:i64)->Opus
+  = opus_new(arena,rate,channels,true,application)
+effect(process) fn opus_decoder(arena:Arena,rate:i64,channels:i64)->Opus
+  = opus_new(arena,rate,channels,false,0)
+effect(process) fn opus_ready(codec:Opus)->bool = codec.valid && ref_live(codec.store)
+private effect(process) fn set_option(m:Buffer,request:i64,value:i64)->i64
+  = let stored=wr(m,560000,value) in ox_opus_encoder_ctl(m,655360,425984,request,560000)
+effect(process) fn opus_settings(codec:Opus,bitrate:i64,complexity:i64,vbr:bool,fec:bool,loss:i64,dtx:bool)->bool
+  = if !opus_ready(codec) || !codec.encoding || bitrate<500 || bitrate>512000 || complexity<0 || complexity>10 || loss<0 || loss>100 then false else
+    set_option(borrow_ref(codec.store),4002,bitrate)==0 && set_option(borrow_ref(codec.store),4010,complexity)==0 &&
+    set_option(borrow_ref(codec.store),4006,flag(vbr))==0 && set_option(borrow_ref(codec.store),4012,flag(fec))==0 &&
+    set_option(borrow_ref(codec.store),4014,loss)==0 && set_option(borrow_ref(codec.store),4016,flag(dtx))==0
+effect(process) fn opus_encode(codec:Opus,pcm:Arr u8 n,limit:i64)->BytesResult
+  = if !opus_ready(codec) || !codec.encoding || (codec.channels!=1 && codec.channels!=2) || limit<1 || limit>1276 || n==0 || n>23040 ||
+       rem32(n,2*codec.channels)!=0 then bytes_error(22,"invalid Opus encoder, PCM or limit",0) else
+    let samples=quotient(n,2*codec.channels) in
+    let copied=buffer_write(borrow_ref(codec.store),524288,pcm) in check copied.ok in
+    let size=ox_opus_encode(borrow_ref(codec.store),655360,425984,524288,samples,557056,limit) in
+    if size<=0 || size>limit then bytes_error(22,"Opus encoding failed",0) else buffer_read(borrow_ref(codec.store),557056,size)
+effect(process) fn opus_decode(codec:Opus,packet:Arr u8 n,samples:i64,fec:bool)->BytesResult
+  = if !opus_ready(codec) || codec.encoding || samples<1 || samples>codec.rate*120/1000 || n>65535 then bytes_error(22,"invalid Opus decoder, packet or duration",0) else
+    let copied=buffer_write(borrow_ref(codec.store),557056,packet) in check copied.ok in
+    let size=ox_opus_decode(borrow_ref(codec.store),655360,425984,if n==0 then 0 else 557056,n,524288,samples,flag(fec)) in
+    if size<=0 || size>samples then bytes_error(22,"Opus decoding failed",0) else buffer_read(borrow_ref(codec.store),524288,size*2*codec.channels)
+
+; Range checksum of the last packet, as in the RFC test vectors.
+effect(process) fn opus_range(codec:Opus)->i64
+  = if !opus_ready(codec) then -1 else
+    let saved=wr(borrow_ref(codec.store),624000,624008) in
+    let code=if codec.encoding then ox_opus_encoder_ctl(borrow_ref(codec.store),655360,425984,4031,624000)
+      else ox_opus_decoder_ctl(borrow_ref(codec.store),655360,425984,4031,624000) in
+    if code!=0 then -1 else ux(rd(borrow_ref(codec.store),624008))
+effect(process) fn opus_reset(codec:Opus)->bool
+  = if !opus_ready(codec) then false else
+    if codec.encoding then ox_opus_encoder_ctl(borrow_ref(codec.store),655360,425984,4028,0)==0
+    else ox_opus_decoder_ctl(borrow_ref(codec.store),655360,425984,4028,0)==0

@@ -1,0 +1,86 @@
+import "std:net"
+import "pkg:opus" as op
+import "std:option"
+import "std:arena"
+import "pkg:sdp" as desc
+import "pkg:rtp" as rtp
+import "pkg:audio" as audio
+import "std:dtls"
+import "std:strings"
+import "std:errors"
+; One sendrecv audio m-line. Signalling must be authenticated by the caller.
+; A controlled ICE responder learns the browser's peer-reflexive address
+; from its authenticated check, even when the offer uses mDNS candidates.
+sealed type VoiceOffer = {ok:bool,mid:Arr u8 _,user:Arr u8 _,password:Arr u8 _,fingerprint:Arr u8 _,ssrc:i64,payload:i64,opus:bool}
+private fn vo_bad()->VoiceOffer
+  = VoiceOffer {ok=false,mid="",user="",password="",fingerprint="",ssrc=0,payload= -1,opus=false}
+private fn vo_upper(text:Arr u8 n)->Arr u8 _
+  = arr(i in 0..n) if text[i]>='a' && text[i]<='z' then u8(i64(text[i])-32) else text[i]
+private fn vo_safe(text:Arr u8 n,minimum:i64)->bool
+  = n>=minimum && n<=256 && loop(i=0,ok=true) while ok && i<n next(i+1,let c=str_byte(text,i) in
+      c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c==43 || c==47 || c==45 || c==95) yield ok
+private fn vo_attr(d:desc::Sdp,m:desc::SdpMedia,key:Arr u8 _)->Arr u8 _
+  = let found=desc::sdp_attribute(m.attributes,key) in if found.present then found.value else desc::sdp_attribute(d.attributes,key).value
+private fn vo_codec(c:desc::SdpCodec,opus:bool)->bool
+  = if opus then c.payload>=96 && c.payload<=127 && str_equal(vo_upper(c.name),"OPUS") && c.rate==48000 && c.channels==2
+    else c.payload==0 && str_equal(vo_upper(c.name),"PCMU") && c.rate==8000 && c.channels==1
+private fn vo_fp(value:Arr u8 n)->bool
+  = n==103 && str_starts(value,"SHA-256 ") && loop(i=8,ok=true) while ok && i<n next(i+1,
+      let c=str_byte(value,i) in if i%3==1 then c==58 else c>=48 && c<=57 || c>=65 && c<=70) yield ok
+fn voice_offer(text:Arr u8 _,opus:bool)->VoiceOffer
+  = let parsed=desc::sdp_parse(text) in let d=parsed.value in let sections=d.media in
+    if !parsed.ok || len(sections)!=1 then vo_bad() else
+    let m=sections[0] in let setup=vo_attr(d,m,"setup") in
+    if !str_equal(m.kind,"audio") || m.port<=0 || !str_equal(m.protocol,"UDP/TLS/RTP/SAVPF") ||
+       !str_equal(desc::sdp_direction(d,m),"sendrecv") || !desc::sdp_attribute(m.attributes,"rtcp-mux").present ||
+       !(str_equal(setup,"actpass") || str_equal(setup,"active")) then vo_bad() else
+    let mid=vo_attr(d,m,"mid") in let user=vo_attr(d,m,"ice-ufrag") in let password=vo_attr(d,m,"ice-pwd") in
+    let fp=vo_upper(vo_attr(d,m,"fingerprint")) in let source=desc::sdp_attribute(m.attributes,"ssrc").value in
+    let end=loop(i=0) while i<len(source) && str_byte(source,i)!=32 next(i+1) yield i in
+    let remote=int_parse(str_slice(source,0,end)) in let codecs=desc::sdp_codecs(m) in
+    let pt=loop(i=0,p= -1) while p<0 && i<len(codecs) next(i+1,check i>=0 && i<len(codecs) in
+      if vo_codec(codecs[i],opus) then codecs[i].payload else p) yield p in
+    if !vo_safe(mid,1) || !vo_safe(user,4) || !vo_safe(password,22) || !vo_fp(fp) || !remote.ok ||
+       remote.value<=0 || remote.value>4294967295 || pt<0 then vo_bad() else
+    VoiceOffer {ok=true,mid=mid,user=user,password=password,fingerprint=str_slice(fp,8,103),ssrc=remote.value,payload=pt,opus=opus}
+fn voice_answer(offer:VoiceOffer,identity:DtlsIdentity,user:Arr u8 _,password:Arr u8 _,host:Arr u8 _,port:i64,ssrc:i64)->Arr u8 _
+  = if !offer.ok || !identity.ok || !vo_safe(offer.mid,1) || !vo_safe(user,4) || !vo_safe(password,22) ||
+       ssrc<=0 || ssrc>4294967295 || ssrc==offer.ssrc || port<=0 || port>65535 ||
+       len(host)<7 || len(host)>15 || str_equal(host,"localhost") || len(net_ipv4(host))!=4 then "" else
+    let pt=int_text(offer.payload) in
+    concat("v=0\r\no=- ",int_text(ssrc)," 1 IN IP4 ",host,"\r\ns=-\r\nt=0 0\r\na=group:BUNDLE ",offer.mid,
+      "\r\na=msid-semantic: WMS neo\r\nm=audio ",int_text(port)," UDP/TLS/RTP/SAVPF ",pt,"\r\nc=IN IP4 ",host,
+      "\r\na=mid:",offer.mid,"\r\na=ice-ufrag:",user,"\r\na=ice-pwd:",password,"\r\na=fingerprint:sha-256 ",identity.fingerprint,
+      "\r\na=setup:passive\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:",pt,if offer.opus then " opus/48000/2" else " PCMU/8000",
+      "\r\na=msid:neo voice\r\na=ssrc:",int_text(ssrc)," cname:neo\r\na=ssrc:",int_text(ssrc)," msid:neo voice",
+      "\r\na=candidate:1 1 UDP 2130706431 ",host," ",int_text(port)," typ host\r\na=end-of-candidates\r\n")
+; Reuse one codec pair throughout a call. A PCMU session allocates no Opus state.
+sealed type VoiceAudio = {offer:VoiceOffer,ssrc:i64,ok:bool,encoder:Option<Ref<op::Opus>>,decoder:Option<Ref<op::Opus>>}
+type VoiceFrame = {ok:bool,sequence:i64,timestamp:i64,marker:bool,pcm:Arr u8 _}
+effect(fs,net,process) fn voice_open(arena:Arena,offer:VoiceOffer,ssrc:i64)->VoiceAudio
+  = let ok=offer.ok && ssrc>0 && ssrc<=4294967295 && offer.ssrc!=ssrc in
+    let base=VoiceAudio {offer=offer,ssrc=ssrc,ok=ok,encoder=None::<Ref<op::Opus>>(),decoder=None::<Ref<op::Opus>>()} in
+    if !ok || !offer.opus then base else
+    using encoder=op::opus_encoder(arena,48000,1,2048) in using decoder=op::opus_decoder(arena,48000,1) in
+    let ready=op::opus_ready(decoder) && op::opus_settings(encoder,32000,5,true,false,0,false) in
+    if !ready then base with {ok=false} else base with {encoder=Some(adopt(encoder,arena)),decoder=Some(adopt(decoder,arena))}
+fn voice_rate(session:VoiceAudio)->i64 = if session.offer.opus then 48000 else 8000
+; Pass authenticated plaintext RTP in sequence order. Output PCM is mono,
+; signed 16-bit little endian. Sequence numbers and timestamps wrap on the wire.
+effect(process) fn voice_receive(session:VoiceAudio,packet:Arr u8 _)->VoiceFrame
+  = let p=rtp::rtp_parse(packet) in let offer=session.offer in
+    let valid=session.ok && p.ok && p.ssrc==offer.ssrc && p.payload_type==offer.payload && len(p.payload)>0 && len(p.payload)<=1500 in
+    let raw=if !valid then bytes_error(22,"invalid audio RTP",0) else
+      match session.decoder { None => audio::g711_decode(p.payload,false),
+        Some(d) => op::opus_decode(borrow_ref(d),p.payload,5760,false) } in
+    VoiceFrame {ok=raw.ok,sequence=p.sequence,timestamp=p.timestamp,marker=p.marker,pcm=raw.value}
+effect(process) fn voice_send(session:VoiceAudio,frame:VoiceFrame)->BytesResult
+  = let n=len(frame.pcm) in
+    if !session.ok || !frame.ok || n==0 || n%2!=0 || n>(if session.offer.opus then 11520 else 3000) ||
+       frame.sequence<0 || frame.sequence>65535 || frame.timestamp<0 || frame.timestamp>4294967295
+      then bytes_error(22,"invalid audio frame",0) else
+    let payload=match session.encoder {None => audio::g711_encode(frame.pcm,false),
+      Some(e) => op::opus_encode(borrow_ref(e),frame.pcm,1200)} in
+    if !payload.ok then payload else
+    rtp::rtp_encode(rtp::RTPPacket {ok=true,ssrc=session.ssrc,sequence=frame.sequence,timestamp=frame.timestamp,
+      marker=frame.marker,payload_type=session.offer.payload,csrc=arr(i in 0..0) 0,extension_profile= -1,extension="",payload=payload.value})

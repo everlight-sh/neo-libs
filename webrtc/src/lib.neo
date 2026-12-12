@@ -1,3 +1,5 @@
+import "std:errors"
+import "voice.neo"
 import "channel.neo"
 import "pkg:ice" as ice
 import "pkg:srtp" as media
@@ -52,3 +54,14 @@ effect(fs,net,process) fn peer_media(arena:Arena,peer:Peer,local_ssrc:i64,remote
     using outgoing=media::srtp_new(arena,if client then keys.client_key else keys.server_key,if client then keys.client_salt else keys.server_salt,local_ssrc) in
     using incoming=media::srtp_new(arena,if client then keys.server_key else keys.client_key,if client then keys.server_salt else keys.client_salt,remote_ssrc) in
     PeerMedia {outgoing=adopt(outgoing,arena),incoming=adopt(incoming,arena)}
+
+; Use only with a connected peer. Keep both contexts for the lifetime of
+; the SSRC pair. SRTCP uses a separate packet index and authentication path.
+effect(process) fn voice_decrypt(session:VoiceAudio,keys:PeerMedia,wire:Arr u8 n)->VoiceFrame
+  = let bad=VoiceFrame {ok=false,sequence=0,timestamp=0,marker=false,pcm=""} in
+    if !session.ok || n<12 || str_byte(wire,1)>=192 && str_byte(wire,1)<=223 then bad else
+    let raw=media::srtp_decrypt(borrow_ref(keys.incoming),wire) in
+    if !raw.ok then bad else voice_receive(session,raw.value)
+effect(process) fn voice_encrypt(session:VoiceAudio,keys:PeerMedia,frame:VoiceFrame)->BytesResult
+  = let packet=voice_send(session,frame) in
+    if !packet.ok then packet else media::srtp_encrypt(borrow_ref(keys.outgoing),packet.value)

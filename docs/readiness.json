@@ -104,15 +104,18 @@
     },
     {
       "id": "opus-codec",
-      "status": "partial",
-      "profile": "Fixed SILK 8 kHz mono 10 ms packets. No arbitrary Opus decode, CELT, PLC or FEC",
+      "status": "implemented-profile",
+      "profile": "Single-stream fixed-point Opus with SILK, hybrid and CELT, mono and stereo at 8/12/16/24/48 kHz, PLC, in-band FEC and DTX. No surround, DRED or container",
       "sources": [
         "opus-packet/src/lib.neo",
-        "audio/src/opus_nb.neo"
+        "audio/src/opus_nb.neo",
+        "opus/src/lib.neo"
       ],
       "tests": [
         "tests/test_media.py",
-        "tests/test_opus_nb.py"
+        "tests/test_opus_nb.py",
+        "tests/test_opus.py",
+        "tests/opus_vectors.py"
       ]
     },
     {
@@ -153,27 +156,33 @@
     {
       "id": "sdp-sctp-webrtc",
       "status": "partial",
-      "profile": "Audio SDP, one nominated ICE/DTLS component with fingerprint verification, SRTP export and one active ordered SCTP channel. No browser interop or general SCTP",
+      "profile": "One IPv4 ICE/DTLS component, fingerprint verification, SRTP and two-way PCMU or Opus on desktop Chrome, Firefox and Safari. One active ordered SCTP channel. WAN, browser data channels and general SCTP remain unverified",
       "sources": [
         "sdp/src/lib.neo",
         "webrtc/src/lib.neo",
-        "webrtc/src/channel.neo"
+        "webrtc/src/channel.neo",
+        "webrtc/src/voice.neo"
       ],
       "tests": [
         "tests/test_sdp.py",
         "tests/test_peer.py",
-        "tests/test_channel.py"
+        "tests/test_channel.py",
+        "tests/voice.neo",
+        "tests/browser_voice.py",
+        "tests/voice.html"
       ]
     },
     {
       "id": "full-duplex-session",
       "status": "partial",
-      "profile": "Bounded input and output queues, timed frames, interruption and reconnect generations. Host supplies devices and scheduling. Live concurrent tools remain unverified",
+      "profile": "Two-way synthetic browser voice on one host. Realtime model session queues, timed frames, interruption and reconnect generations. Host supplies devices and scheduling. Live service and concurrent tools remain unverified",
       "sources": [
-        "realtime/src/lib.neo"
+        "realtime/src/lib.neo",
+        "webrtc/src/voice.neo"
       ],
       "tests": [
-        "tests/test_realtime_audio.py"
+        "tests/test_realtime_audio.py",
+        "tests/browser_voice.py"
       ]
     },
     {

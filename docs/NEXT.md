@@ -1,4 +1,4 @@
-# neo-libs v0.5.0 profiles
+# neo-libs profiles
 
 Use Neo 0.2.22 for the ownership fix when passing
 records and derived fields to one call. Run `neo pkg verify` at the root.
@@ -8,6 +8,9 @@ records and derived fields to one call. Run `neo pkg verify` at the root.
 All PCM below is signed little-endian 16-bit. The codecs are pure Neo.
 External decoders run only in the tests.
 
+- [`opus`](../opus/README.md) handles single-stream SILK, hybrid and CELT,
+  including mono, stereo, loss concealment and in-band FEC. Use it for
+  browser audio. The older fixed speech profile remains in `audio`.
 - `opus_nb_new` creates a state for **one** direction. Thread its
   replacement through `opus_nb_encode` or `opus_nb_decode`. Each packet
   represents 80 mono samples at 8 kHz. This fixed unvoiced SILK profile
@@ -45,8 +48,9 @@ on stream zero. Wait for `channel_ready` before each `channel_send`.
 Only one message can be outstanding, with 1–1,000 bytes per message.
 Fragmentation, channel reset, graceful SCTP shutdown, passive opening and
 multiple streams are outside this subset. The Pion check covers SCTP and
-DCEP over framed pipes separately from DTLS. Browser interoperability
-and a complete live voice session remain unverified.
+DCEP over framed pipes separately from DTLS. Browser data channels remain
+unverified. [The browser voice tests](VOICE.md) cover two-way PCMU and Opus
+media between Chrome, Firefox and Safari on one host.
 
 ## Provider and tool transports
 

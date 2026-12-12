@@ -1,0 +1,89 @@
+import "pkg:webrtc" as pc
+import "pkg:ice" as ice
+import "std:dtls"
+import "std:datagram"
+import "std:reactor"
+import "std:random"
+import "std:io"
+import "std:arena"
+import "std:strings"
+private effect(process) fn secret(n:i64)->Arr u8 _
+  = let b=random_bytes(n) in check b.ok in b.value
+private fn credential(bytes:Arr u8 n)->Arr u8 _
+  = let abc="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" in
+    arr(i in 0..n) let j=i64(bytes[i])%64 in check j>=0 && j<64 in abc[j]
+type Call = {peer:pc::Peer,rx:i64,tx:i64,rejected:i64,heard:i64}
+private effect(net,time,process) fn pump(socket:Datagram,cancel:Cancellation,p:pc::Peer)->pc::PeerStep
+  = let tick=pc::peer_tick(p,monotonic_ms().value,secret(12)) in
+    let tx=if len(tick.send)>0 then datagram_try_send(socket,tick.host,tick.port,tick.send).ok else false in
+    let got=datagram_receive(socket,65507,deadline_after(2).value,cancel) in
+    if !got.ok || !str_equal(got.host,ice::ice_candidate_at(p.agent.locals,0).host) then tick with {send=""} else
+    let received=pc::peer_receive(tick.peer,0,got.host,got.port,got.bytes,monotonic_ms().value) in
+    let reply=if len(received.send)>0 then datagram_try_send(socket,received.host,received.port,received.send).ok else false in received
+
+type Endpoint = {peer:pc::Peer,offer:pc::VoiceOffer,ssrc:i64}
+type Stream = {keys:pc::PeerMedia,session:pc::VoiceAudio,first:i64}
+type Pair = {a:Call,b:Call}
+private effect(net,fs,process) fn endpoint(socket:Datagram,address:Arr u8 _,offer:pc::VoiceOffer,now:i64)->Endpoint
+  = let port=datagram_local_port(socket).value in
+    let id=dtls_identity(secret(32),secret(8),"neo",now-86400,3) in
+    let ssrc=1+bit_and(random_i64().value,2147483647) in let user=credential(secret(12)) in let pwd=credential(secret(32)) in
+    let answer=pc::voice_answer(offer,id,user,pwd,address,port,ssrc) in check len(answer)>0 in
+    let out=print_out(concat(answer,"\n")) in
+    let me=ice::ice_agent(false,secret(8),user,pwd) in
+    let agent=ice::ice_remote_credentials(ice::ice_add_local(me,ice::ice_host(address,port,1,65535)),offer.user,offer.password) in
+    let peer=pc::peer_new(agent,id,false,secret(64),offer.fingerprint) in
+    Endpoint {peer=peer,offer=offer,ssrc=ssrc}
+private effect(fs,net,process) fn stream(arena:Arena,ep:Endpoint,live:pc::Peer)->Stream
+  = let keys=pc::peer_media(arena,live,ep.ssrc,ep.offer.ssrc) in
+    let session=pc::voice_open(arena,ep.offer,ep.ssrc) in check session.ok in
+    Stream {keys=keys,session=session,first=bit_and(random_i64().value,65535)}
+private fn call(p:pc::Peer)->Call = Call {peer=p,rx=0,tx=0,rejected=0,heard=0}
+private fn ready(p:pc::Peer)->bool = pc::peer_connected(p) && dtls_srtp(p.tls).ok
+private effect(net,time,process) fn audio_turn(socket:Datagram,cancel:Cancellation,call:Call,source:Stream,
+    target:Datagram,to:pc::Peer,dest:Stream)->Call
+  = let turn=pump(socket,cancel,call.peer) in let wire=turn.protected_media in let current=call with {peer=turn.peer} in
+    if len(wire)<12 || str_byte(wire,1)>=192 && str_byte(wire,1)<=223 then current else
+    let route=ice::ice_route(to.agent) in
+    if !ready(turn.peer) || !ready(to) || !route.ok then current else
+    let frame=pc::voice_decrypt(source.session,source.keys,wire) in
+    if !frame.ok then current with {rejected=call.rejected+1} else
+    let protected=pc::voice_encrypt(dest.session,dest.keys,frame with {sequence=(dest.first+current.rx)%65536}) in
+    let sent=protected.ok && datagram_try_send(target,route.host,route.port,protected.value).ok in
+    let heard=loop(i=1,loud=false) while i<len(frame.pcm) && !loud next(i+2,
+      let c=str_byte(frame.pcm,i) in c>2 && c<253) yield loud in
+    current with {rx=current.rx+1,tx=current.tx+(if sent then 1 else 0),heard=current.heard+(if heard then 1 else 0)}
+private effect(net,fs) fn finish(socket:Datagram,done:Call)->unit
+  = let close=pc::peer_close(done.peer) in
+    let sent=if len(close.send)>0 then datagram_try_send(socket,close.host,close.port,close.send).ok else false in
+    let out=print_out(concat("media ",int_text(done.rx)," ",int_text(done.tx)," ",int_text(done.heard)," ",int_text(done.rejected),"\n")) in noop()
+private effect(net,time,process) fn advance(a:Datagram,b:Datagram,cancel:Cancellation,state:Pair)->Pair
+  = Pair {a=call(pump(a,cancel,state.a.peer).peer),b=call(pump(b,cancel,state.b.peer).peer)}
+private effect(net,time,process) fn bridge(a:Datagram,b:Datagram,cancel:Cancellation,state:Pair,x:Stream,y:Stream)->Pair
+  = let left=audio_turn(a,cancel,state.a,x,b,state.b.peer,y) in
+    Pair {a=left,b=audio_turn(b,cancel,state.b,y,a,left.peer,x)}
+effect(fs,net,time,process,env) fn main()->unit
+  = let input=file_read(0,131073) in let now=int_parse(cli_arg(1).value) in
+    let sep=str_find(input.value,"\x00") in let is_opus=str_equal(cli_arg(2).value,"opus") in
+    let offer=pc::voice_offer(if sep.present then str_slice(input.value,0,sep.value) else input.value,is_opus) in
+    if !input.ok || !offer.ok || !now.ok then let out=print_out("invalid offer\n") in noop() else
+    let address=cli_arg(3).value in using socket=udp_bind_ipv4(address,0) in using cancel=new_cancellation() in
+    let ep=endpoint(socket,address,offer,now.value) in
+    let until=monotonic_ms().value+12000 in using arena=new_arena(32) in
+    if sep.present then (
+      let second=pc::voice_offer(str_slice(input.value,sep.value+1,len(input.value)),is_opus) in check second.ok in
+      using other=udp_bind_ipv4(address,0) in let remote=endpoint(other,address,second,now.value) in
+      let live=loop(p=Pair {a=call(ep.peer),b=call(remote.peer)}) while !p.a.peer.failed && !p.b.peer.failed &&
+        !(ready(p.a.peer) && ready(p.b.peer)) && monotonic_ms().value<until next(advance(socket,other,cancel,p)) yield p in
+      check ready(live.a.peer) && ready(live.b.peer) in
+      let x=stream(arena,ep,live.a.peer) in let y=stream(arena,remote,live.b.peer) in
+      let deadline=monotonic_ms().value+8000 in
+      let done=loop(p=live) while (p.a.tx<120 || p.b.tx<120) && !p.a.peer.failed && !p.b.peer.failed && monotonic_ms().value<deadline
+        next(bridge(socket,other,cancel,p,x,y)) yield p in
+      let closed=finish(socket,done.a) in finish(other,done.b)) else
+    let live=loop(p=ep.peer) while !p.failed && !pc::peer_connected(p) && monotonic_ms().value<until next(pump(socket,cancel,p).peer) yield p in
+    if !ready(live) then let out=print_out("ICE/DTLS failed\n") in noop() else
+    let channel=stream(arena,ep,live) in
+    let deadline=monotonic_ms().value+6000 in
+    let done=loop(c=call(live)) while c.tx<120 && !c.peer.failed && monotonic_ms().value<deadline
+      next(audio_turn(socket,cancel,c,channel,socket,c.peer,channel)) yield c in finish(socket,done)

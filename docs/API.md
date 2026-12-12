@@ -179,7 +179,8 @@ service. Audio is passed through in the session's format.
 little-endian PCM16. The media tests exhaust μ-law encoding for all 65,536
 PCM16 bit patterns and both 256-entry decode tables against values recorded
 from a Go reference implementation. Matching G.711 media can pass through
-without transcoding; arbitrary Opus input cannot.
+without transcoding. For Opus PCM conversion use [neo-opus](../opus/README.md).
+See [voice sessions](VOICE.md) for SDP, ICE, DTLS and encrypted RTP.
 
 RTP parse/encode preserves CSRC/extensions/payload and validates wire bounds.
 `rtp_order_new/push/tick` use an eight-packet window, 40 ms missing-packet wait

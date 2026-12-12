@@ -1,0 +1,106 @@
+<!doctype html><meta charset="utf-8"><title>Neo voice loopback</title>
+<h1>Neo voice loopback</h1>
+<p>Generated audio only. No microphone or speakers. The peer runs on this computer.</p>
+<button id="resume">Start audio</button>
+<pre id="info"></pre>
+<script>
+const info=document.getElementById("info");
+const post=(path,value)=>fetch(path,{method:"POST",body:value}).then(r=>r.text());
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const audio=new AudioContext();
+document.querySelector("#resume").onclick=()=>audio.resume();
+const sideParam=new URLSearchParams(location.search).get("side");
+const paired=sideParam!==null || location.search==="?pair";
+async function cross(path,value){
+  let reply=await post("cross/"+path+"/"+sideParam,value);
+  for(let i=0;reply==="waiting" && i<900;i++){
+    await sleep(50);
+    reply=await post("poll/"+path+"/"+sideParam,"?");
+  }
+  if(reply==="waiting") throw Error("other browser timed out");
+  return reply;
+}
+function rendezvous(codec) {
+  const offers=[], waiting=[];
+  return (side,sdp)=>new Promise((resolve,reject)=>{
+    offers[side]=sdp;
+    waiting[side]={resolve,reject};
+    if(waiting[0] && waiting[1]) {
+      post("offer/"+codec,offers.join("\0")).then(text=>{
+        const answers=text.split("\0");
+        waiting.forEach((w,i)=>w.resolve(answers[i]));
+      }).catch(e=>waiting.forEach(w=>w.reject(e)));
+    }
+  });
+}
+async function run(codec,side,exchange) {
+  const tones=paired?[440,880]:[523.25];
+  const expected=tones[paired?1-side:0];
+  const pc=new RTCPeerConnection({iceServers:[]});
+
+  const result={codec,side,source:tones[side],expected, browser:navigator.userAgent,candidates:[]};
+  pc.onicecandidate=e=>{if(e.candidate)result.candidates.push(e.candidate.type+":"+e.candidate.protocol+":"+(e.candidate.address==="127.0.0.1"?"loopback":"other"))};
+  pc.onicecandidateerror=e=>result.iceError=e.errorText;
+  const src=audio.createOscillator(), sink=audio.createMediaStreamDestination();
+  try {
+    src.frequency.value=tones[side];
+    src.connect(sink);src.start();
+
+    pc.addTrack(sink.stream.getAudioTracks()[0],sink.stream);
+    const analyser=audio.createAnalyser();
+    analyser.fftSize=4096;
+    let receiver;const player=new Audio();player.muted=true;
+    pc.ontrack=({track})=>{
+      player.srcObject=new MediaStream([track]);player.play().catch(()=>{});
+      receiver=audio.createMediaStreamSource(player.srcObject);
+      receiver.connect(analyser);
+      analyser.connect(audio.createMediaStreamDestination());
+    };
+    const offer=await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const answer=await exchange(side,offer.sdp);
+    if (!answer.startsWith("v=0")) throw Error(answer);
+    await pc.setRemoteDescription({type:"answer",sdp:answer});
+    result.frequency=0;result.peak=-200;result.received=0;
+    for(let i=0;i<85;i++){
+      await sleep(100);
+      const stats=await pc.getStats();
+      for(const row of stats.values()) {
+        if(row.type==="inbound-rtp" && row.kind!=="video"){
+          result.received=Math.max(result.received,row.packetsReceived||0);
+          result.energy=row.totalAudioEnergy;result.samples=row.totalSamplesReceived;
+          result.media=stats.get(row.codecId)?.mimeType;
+        }
+        if(row.type==="outbound-rtp") result.sent=row.packetsSent;
+      }
+      const bins=new Float32Array(analyser.frequencyBinCount);analyser.getFloatFrequencyData(bins);
+      const peak=Math.max(...bins);
+      if(peak>result.peak){result.peak=peak;result.frequency=bins.indexOf(peak)*audio.sampleRate/analyser.fftSize;}
+      result.ice=pc.iceConnectionState;result.connection=pc.connectionState;result.audio=audio.state;
+      info.textContent=JSON.stringify(result,null,2);
+      if(result.received>=80 && result.peak>-55 && Math.abs(result.frequency-expected)<28)break;
+      if(pc.connectionState==="failed") break;
+    }
+    // Keep sending while the other endpoint is still measuring its inbound stream.
+    if(sideParam!==null)await cross("ready/"+codec,"1");
+  } catch(e) {result.error=String(e)}
+  finally {pc.close();src.stop();sink.stream.getTracks().forEach(t=>t.stop());}
+  info.textContent=JSON.stringify(result,null,2);
+  return result;
+}
+(async()=>{
+  await audio.resume();
+  for(const codec of ["pcmu","opus"]){
+    if(sideParam!==null){
+      const result=await run(codec,Number(sideParam),(_,sdp)=>cross("offer/"+codec,sdp));
+      await cross("result/"+codec,JSON.stringify(result));
+      continue;
+    }
+    const exchange=paired?rendezvous(codec):(_,sdp)=>post("offer/"+codec,sdp);
+    const results=await Promise.all((paired?[0,1]:[0]).map(side=>run(codec,side,exchange)));
+    await post("result",JSON.stringify(results));
+    info.textContent=JSON.stringify(results,null,2);
+  }
+  await audio.close();
+  info.textContent+="\nFinished. You can close this tab."})()
+</script>

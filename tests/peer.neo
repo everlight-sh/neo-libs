@@ -27,6 +27,26 @@ private fn connect(wrong:bool)->Peers
     let b=pc::peer_new(agent(false,5002,5001),bob,false,bytes(6,64),alice.fingerprint) in
     check len(pc::peer_send(a,"early").send)==0 in
     loop(i=1,p=Peers {a=a,b=b}) while i<100 && !p.a.failed && !p.b.failed && !(pc::peer_connected(p.a) && pc::peer_connected(p.b)) next(i+1,step(p,i*50)) yield p
+private fn description(ssrc:i64,fp:Arr u8 _,rate:i64)->Arr u8 _
+  = concat("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bravo\r\na=ice-pwd:password-for-bravo-1234567\r\n",
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\nc=IN IP4 127.0.0.1\r\na=sendrecv\r\na=mid:0\r\na=rtcp-mux\r\n",
+    "a=setup:actpass\r\na=fingerprint:sha-256 ",fp,"\r\na=rtpmap:111 opus/",int_text(rate),"/2\r\na=ssrc:",int_text(ssrc)," cname:voice\r\n")
+private effect(fs,net,process) fn check_voice(arena:Arena,a:pc::PeerMedia,b:pc::PeerMedia)->bool
+  = let id=dtls_identity(bytes(1,32),bytes(2,8),"alice",1796860800,30) in
+    let x=pc::voice_offer(description(2,id.fingerprint,48000),true) in
+    let y=pc::voice_offer(description(1,id.fingerprint,48000),true) in
+    check x.ok && y.ok && x.payload==111 && !pc::voice_offer(description(1,"bad",48000),true).ok in
+    check !pc::voice_offer(description(1,id.fingerprint,8000),true).ok in
+    check len(pc::voice_answer(y,id,"bravo","password-for-bravo-1234567","999.0.0.1",9,2))==0 in
+    let sender=pc::voice_open(arena,x,1) in let receiver=pc::voice_open(arena,y,2) in
+    check sender.ok && receiver.ok && pc::voice_rate(sender)==48000 in
+    let frame=pc::VoiceFrame {ok=true,sequence=2,timestamp=4294967295,marker=true,pcm=bytes(13,1920)} in
+    let invalid=pc::voice_send(sender,frame with {pcm="x"}) in check !invalid.ok in
+    let wire=pc::voice_encrypt(sender,a,frame) in check wire.ok in
+    let bad=pc::voice_decrypt(receiver,b,concat(wire.value,"x")) in check !bad.ok in
+    let got=pc::voice_decrypt(receiver,b,wire.value) in
+    got.ok && got.sequence==2 && got.marker && got.timestamp==frame.timestamp && len(got.pcm)==1920 &&
+      !pc::voice_decrypt(receiver,b,wire.value).ok
 effect(fs,net,process) fn main()->i64
   = let p=connect(false) in check pc::peer_connected(p.a) && pc::peer_connected(p.b) in
     let tx=pc::peer_send(p.a,"hello") in
@@ -38,4 +58,5 @@ effect(fs,net,process) fn main()->i64
     let incoming=pc::peer_receive(rx.peer,0,"127.0.0.1",5001,protected.value,5200) in
     let decoded=media::srtp_decrypt(borrow_ref(b.incoming),incoming.protected_media) in check decoded.ok && str_equal(decoded.value,packet) in
     let replay=media::srtp_decrypt(borrow_ref(b.incoming),incoming.protected_media) in check !replay.ok in
+    let voice=check_voice(arena,a,b) in check voice in
     let wrong=connect(true) in check wrong.a.failed && !pc::peer_connected(wrong.a) in 42
