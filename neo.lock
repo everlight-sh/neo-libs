@@ -178,7 +178,7 @@
       "dependency_paths": {},
       "name": "neo-providers",
       "path": "providers",
-      "sha256": "a886a58b98eea03a035c75b8252a8ee573d3822bb965dd645b8277e3e6bf4040",
+      "sha256": "e67eb14fd171861d364fe045ca0f5f197f4787f79c57a6f583dd24ac812eae70",
       "version": "0.1.0"
     },
     "neo-realtime@0.1.0": {

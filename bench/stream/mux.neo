@@ -1,0 +1,36 @@
+import "pkg:providers" as p
+import "std:io"
+import "std:fs"
+import "std:vec"
+import "std:https_client"
+
+type Pair = {a:p::ProviderMux,b:p::ProviderMux}
+type Replies = {state:p::ProviderMux,ended:i64,words:i64,valid:bool}
+private effect(fs,net,time,process) fn receive(move s:Replies,d:i64)->Replies
+  = let e=p::provider_mux_next(s.state,d) in check e.ok in
+    let words=loop(i=0,words=0) while i<vec_len(e.events) next(i+1,match vec_get(e.events,i) {
+      None=>words,Some(v)=>if !str_equal(v.kind,"text") then words else if str_equal(v.text,"ok") then words+1 else -10000}) yield words in
+    Replies {state=e.mux,ended=s.ended+(if e.done then 1 else 0),words=s.words+words,valid=s.valid && e.id>0}
+private effect(fs,net,time,process) fn finish(move m:p::ProviderMux,count:i64,d:i64)->p::ProviderMux
+  = let r=loop(s=Replies {state=m,ended=0,words=0,valid=true}) while p::provider_mux_active(s.state)>0
+      next(receive(s,d)) yield s in
+    check r.ended==count && r.words==count && r.valid in r.state
+private effect(fs,net,time,process) fn begin(move state:p::ProviderMux,d:i64)->p::ProviderMux
+  = let r=p::provider_mux_start(state,3,"/events","{}",p::chat_headers("key"),d) in check r.ok in r.mux
+private effect(fs,net,time,process) fn send_pair(move pair:Pair,h2:bool,d:i64)->Pair
+  = let a=begin(pair.a,d) in
+    if h2 then (let b=begin(a,d) in Pair {a=finish(b,2,d),b=pair.b}) else
+    let b=begin(pair.b,d) in Pair {a=finish(a,1,d),b=finish(b,1,d)}
+effect(fs,net,env,time,process) fn main()->unit
+  = let port=int_parse(cli_arg(1).value).value in let ca=fs_read(cli_arg(2).value) in
+    let roots=arr(i in 0..1) x509_parse(ca.value) in
+    let rounds=int_parse(cli_arg(3).value).value in let d=deadline_after(30000).value in
+    using arena=new_arena(8) in using stop=new_cancellation() in
+    let a=p::provider_mux_prepare(arena,p::provider_mux("localhost",port,30000,2),roots,d,stop) in check a.session.ok in
+    let h2=a.session.h2 in let second=p::provider_mux("localhost",port,30000,1) in
+    let b=if h2 then second else p::provider_mux_prepare(arena,second,roots,d,stop) in check h2 || b.session.ok in
+    let warm=send_pair(Pair {a=a,b=b},h2,d) in
+    let before=monotonic_ms() in
+    let result=loop(i=0,pair=warm) while i<rounds next(i+1,send_pair(pair,h2,d)) yield pair in
+    let after=monotonic_ms() in let printed=print_out(concat(int_text(after.value-before.value)," ",int_text(result.a.session.opened+result.b.session.opened),"\n")) in
+    let first=p::provider_mux_disconnect(result.a) in let other=p::provider_mux_disconnect(result.b) in noop()

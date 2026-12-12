@@ -105,7 +105,23 @@ fn responses_tool_output(call_id:Arr u8 n,output:Arr u8 _) -> JsonResult
     json_parse(concat("{\"type\":\"function_call_output\",\"call_id\":",json_quote(call_id),",\"output\":",json_quote(output),"}"))
 fn responses_continue(input:Json,items:Json,outputs:Json) -> JsonResult
   = if input.kind!=5 || items.kind!=5 || outputs.kind!=5 then JsonResult { ok=false,value=json_value_null(),error=Error { code=22,message="continuation requires arrays",position=0 } } else
-    let a=json_array_values(input) in let b=json_array_values(items) in let c=json_array_values(outputs) in json_value_array(arr(i in 0..(len(a)+len(b)+len(c))) if i<len(a) then a[i] else if i-len(a)<len(b) then check i-len(a)>=0 && i-len(a)<len(b) in b[i-len(a)] else check i-len(a)-len(b)>=0 && i-len(a)-len(b)<len(c) in c[i-len(a)-len(b)])
+    ; Join the small suffix first so the validated prefix is copied once.
+    let suffix=json_array_concat(items,outputs) in
+    if !suffix.ok then suffix else json_array_concat(input,suffix.value)
+
+private fn continued_size(left_count:i64,left_bytes:i64,right_count:i64,right_bytes:i64)->i64
+  = if left_count==0 then right_bytes else if right_count==0 then left_bytes else left_bytes+right_bytes-1
+; Refuse over-budget continuations before allocating a combined array.
+; The application decides which complete groups may be compacted or omitted.
+fn responses_continue_bounded(input:Json,items:Json,outputs:Json,max_items:i64,max_bytes:i64)->JsonResult
+  = if input.kind!=5 || items.kind!=5 || outputs.kind!=5 || max_items<0 || max_bytes<0 then
+      JsonResult {ok=false,value=json_value_null(),error=Error {code=22,message="Invalid continuation or budget",position=0}} else
+    let a=json_array_len(input) in let b=json_array_len(items) in let c=json_array_len(outputs) in
+    let tail=continued_size(b,len(json_encode(items)),c,len(json_encode(outputs))) in
+    let total=continued_size(a,len(json_encode(input)),b+c,tail) in
+    if a+b+c>max_items || total>max_bytes then
+      JsonResult {ok=false,value=json_value_null(),error=Error {code=27,message="Continuation exceeds budget",position=total}} else
+    responses_continue(input,items,outputs)
 
 ; Optional I/O driver is separate from the pure protocol decoder above. It
 ; accepts the same typed transport used by TCP and pure-Neo TLS libraries.
@@ -723,3 +739,100 @@ private fn batch_parse(move stream:Responses,move sse:SSE,borrow b:Arr u8 n)->Re
 fn responses_feed(move stream:Responses,move sse:SSE,borrow b:Arr u8 n)->ResponsesBatch
   = if len(stream.tail)==0 then batch_parse(stream,sse,b) else
     let joined=concat(stream.tail,b) in batch_parse(stream with {tail=""},sse,joined)
+
+; A single owner drives each origin. Request ids survive reconnections.
+; Admission queues H2 work. HTTP/1.1 uses the same event interface with
+; one active request. No failure automatically replays a POST.
+type ProviderPending = {id:i64,parser:ProviderH2}
+sealed type ProviderMux = {session:ProviderSession,conn:Http2,limit:i64,serial:i64,
+  pending:Vec<ProviderPending>,single:Option<ProviderHTTP<TLSHTTPCapture>>}
+type ProviderMuxStart = {mux:ProviderMux,id:i64,ok:bool,retry:bool,error:Error}
+type ProviderMuxStep = {mux:ProviderMux,id:i64,events:Vec<ProviderEvent>,done:bool,ok:bool,
+  error:Error,retry:bool,failed:Vec<i64>}
+fn provider_mux(host:Arr u8 _,port:i64,idle_ms:i64,limit:i64)->ProviderMux
+  = ProviderMux {session=provider_session(host,port,idle_ms),conn=http2_connection(),
+      limit=if limit<1 then 1 else if limit>http2_stream_capacity() then http2_stream_capacity() else limit,
+      serial=0,pending=vec_empty::<ProviderPending>(),single=None::<ProviderHTTP<TLSHTTPCapture>>()}
+fn provider_mux_active(borrow mux:ProviderMux)->i64
+  = vec_len(mux.pending)+match mux.single { None=>0,Some(h)=>1 }
+effect(fs,net,process) fn provider_mux_disconnect(move mux:ProviderMux)->ProviderMux
+  = mux with {session=provider_disconnect(mux.session),conn=http2_connection(),
+      pending=vec_empty::<ProviderPending>(),single=None::<ProviderHTTP<TLSHTTPCapture>>()}
+effect(fs,net,time,process) fn provider_mux_prepare(arena:Arena,move mux:ProviderMux,roots:Arr Certificate _,
+    deadline:i64,stop:Cancellation)->ProviderMux
+  = if provider_mux_active(mux)>0 then mux else
+    let current=if mux.conn.failure.code!=0 || mux.conn.goaway>=0 then provider_mux_disconnect(mux) else mux in
+    let opened=current.session.opened in
+    let session=provider_prepare_protocol(arena,current.session,roots,deadline,stop,true) in
+    current with {session=session,conn=if session.ok && session.opened==opened then current.conn else http2_connection()}
+private fn mux_refuse(move mux:ProviderMux,code:i64,message:Arr u8 _)->ProviderMuxStart
+  = ProviderMuxStart {mux=mux,id=0,ok=false,retry=false,error=Error {code=code,message=message,position=0}}
+effect(fs,net,time,process) fn provider_mux_start(move mux:ProviderMux,provider:i64,path:Arr u8 _,body:Arr u8 _,
+    headers:Arr HttpHeader _,deadline:i64)->ProviderMuxStart
+  = if !mux.session.ok then mux_refuse(mux,9,"Prepare the connection first") else
+    if provider<1 || provider>3 then mux_refuse(mux,22,"Unknown provider") else
+    if deadline_remaining(deadline)==0 then mux_refuse(mux,110,"Request deadline") else
+    if mux.serial==9223372036854775807 then mux_refuse(mux,75,"Request identifiers exhausted") else
+    if provider_mux_active(mux)>=(if mux.session.h2 then mux.limit else 1) then mux_refuse(mux,11,"Session at capacity") else
+    let id=mux.serial+1 in
+    let authority=if mux.session.port==443 then mux.session.host else concat(mux.session.host,":",int_text(mux.session.port)) in
+    if mux.session.h2 then (
+      let r=provider_h2_start(mux.conn,provider,authority,path,body,headers) in
+      let parser=r.state in let updated=mux with {conn=r.conn} in
+      if !parser.ok then ProviderMuxStart {mux=updated,id=0,ok=false,error=parser.error,retry=r.retry} else
+      let pending=vec_push(updated.pending,ProviderPending {id=id,parser=parser}) in
+      ProviderMuxStart {mux=updated with {pending=pending,serial=id},id=id,ok=true,retry=false,error=no_error()}) else
+    match mux.session.connection {None=>mux_refuse(mux,9,"Disconnected"),Some(link)=>
+      let io=http_tls_transport(link.socket,link.session) in
+      let h=provider_http_start_keepalive(io,provider,authority,path,body,headers,deadline) in
+      if !h.ok then ProviderMuxStart {mux=provider_mux_disconnect(mux),id=0,ok=false,retry=false,error=h.error} else
+      ProviderMuxStart {mux=mux with {single=Some(h),serial=id},id=id,ok=true,retry=false,error=no_error()} }
+private fn mux_find(borrow list:Vec<ProviderPending>,key:i64,wire:bool)->i64
+  = loop(i=0,at= -1) while at<0 && i<vec_len(list) next(i+1,match vec_get(list,i) {
+      None=> -1,Some(p)=>if (if wire then p.parser.stream else p.id)==key then i else -1}) yield at
+private fn mux_remove(move list:Vec<ProviderPending>,at:i64)->Vec<ProviderPending>
+  = match vec_get(list,vec_len(list)-1) {None=>list,Some(p)=>vec_pop(vec_set(list,at,p))}
+private fn mux_step(move mux:ProviderMux,id:i64,events:Vec<ProviderEvent>,done:bool,error:Error,retry:bool)->ProviderMuxStep
+  = ProviderMuxStep {mux=mux,id=id,events=events,done=done,ok=error.code==0,error=error,retry=retry,failed=vec_empty::<i64>()}
+private effect(fs,net,process) fn mux_broken(move mux:ProviderMux,error:Error)->ProviderMuxStep
+  = let ids=loop(i=0,out=vec_empty::<i64>()) while i<vec_len(mux.pending)
+      next(i+1,match vec_get(mux.pending,i) {None=>out,Some(p)=>vec_push(out,p.id)}) yield out in
+    let step=mux_step(provider_mux_disconnect(mux),0,vec_empty::<ProviderEvent>(),true,error,false) in step with {failed=ids}
+private effect(fs,net,time,process) fn mux_h2_next(move mux:ProviderMux,link:TLSHTTPCapture,deadline:i64)->ProviderMuxStep
+  = let io=http_tls_transport(link.socket,link.session) in
+    let e=http2_next(io,mux.conn,deadline) in
+    if e.kind==http2_event_failed() then mux_broken(mux,e.error) else
+    if e.kind==http2_event_goaway() then mux_step(mux with {conn=e.conn},0,vec_empty::<ProviderEvent>(),false,no_error(),false) else
+    let at=mux_find(mux.pending,e.stream,true) in
+    match vec_get(mux.pending,at) {None=>mux_broken(mux,Error {code=71,message="Unexpected stream",position=0}),Some(p)=>
+      let parsed=provider_h2_feed(p.parser,e) in
+      let pending=if parsed.done then mux_remove(mux.pending,at) else
+        vec_set(mux.pending,at,p with {parser=parsed with {events=vec_empty::<ProviderEvent>()}}) in
+      let conn=if parsed.ok then e.conn else http2_flush(io,http2_cancel(e.conn,e.stream),deadline) in
+      let session=if vec_len(pending)==0 then provider_return(mux.session,conn.goaway<0 && conn.failure.code==0) else mux.session in
+      mux_step(mux with {session=session,conn=conn,pending=pending},p.id,parsed.events,parsed.done,parsed.error,e.retry) }
+effect(fs,net,time,process) fn provider_mux_next(move mux:ProviderMux,deadline:i64)->ProviderMuxStep
+  = match mux.single {Some(h)=>
+      let read=provider_http_read(h,deadline) in
+      let end=if read.done then provider_http_finish(read,deadline) else read in
+      let session=if end.done then provider_return(mux.session,end.ok && provider_http_reusable(end)) else mux.session in
+      let single=if end.done then None::<ProviderHTTP<TLSHTTPCapture>>() else Some(end with {events=vec_empty::<ProviderEvent>()}) in
+      let id=mux.serial in mux_step(mux with {session=session,single=single},id,end.events,end.done,end.error,false),
+    None=>if vec_len(mux.pending)==0 then mux_step(mux,0,vec_empty::<ProviderEvent>(),false,no_error(),false) else
+      match mux.session.connection {None=>mux_broken(mux,Error {code=9,message="Disconnected",position=0}),
+        Some(link)=>mux_h2_next(mux,link,deadline)} }
+effect(fs,net,time,process) fn provider_mux_cancel(move mux:ProviderMux,id:i64,deadline:i64)->ProviderMuxStep
+  = let aborted=Error {code=125,message="Stream cancelled",position=0} in
+    let missing=Error {code=9,message="Unknown request",position=0} in
+    if !mux.session.h2 then (
+      if id==mux.serial && provider_mux_active(mux)==1 then mux_step(provider_mux_disconnect(mux),id,vec_empty::<ProviderEvent>(),true,aborted,false)
+      else mux_step(mux,id,vec_empty::<ProviderEvent>(),false,missing,false)) else
+    let at=mux_find(mux.pending,id,false) in
+    match vec_get(mux.pending,at) {None=>mux_step(mux,id,vec_empty::<ProviderEvent>(),false,missing,false),Some(p)=>
+      match mux.session.connection {None=>mux_broken(mux,missing),Some(link)=>
+        let io=http_tls_transport(link.socket,link.session) in
+        let conn=http2_flush(io,http2_cancel(mux.conn,p.parser.stream),deadline) in
+        if conn.failure.code!=0 then mux_broken(mux,conn.failure) else
+        let pending=mux_remove(mux.pending,at) in
+        let session=if vec_len(pending)==0 then provider_return(mux.session,conn.goaway<0) else mux.session in
+        mux_step(mux with {session=session,pending=pending,conn=conn},id,vec_empty::<ProviderEvent>(),true,aborted,false) } }

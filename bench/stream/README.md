@@ -66,3 +66,30 @@ contain 500, 350 and 25 responses respectively. CPU includes user and system
 time of child processes, including amortized startup and output. The driver
 writes results.json and metadata-results.json alongside the generated
 fixtures in the build directory.
+
+## Array updates and concurrent TLS requests
+
+From the repository root, with Neo 0.2.24 on PATH and OpenSSL 3 available
+for the test certificates, run the following in a fresh output directory.
+
+```sh
+root=$PWD
+mkdir -p build/stream
+neo build bench/stream/continue.neo --opt-level 3 -o build/stream/continue
+neo build bench/stream/mux.neo --opt-level 3 -o build/stream/mux
+cd build/stream
+python3 "$root/bench/stream/continue.py" ./continue
+python3 "$root/bench/stream/mux.py" ./mux
+```
+
+The continuation test checks every output byte. It compares a rebuild from
+decoded children with the bounded join. Five runs per size follow a warm-up.
+CPU per append includes initial parsing, final output and process launch
+amortized over the measured batch. Each method still builds a full array.
+
+The multiplexing test compares one HTTP/2 connection with two persistent
+HTTP/1.1 connections. Both POSTs must be in flight before a local TLS
+test peer responds. It waits 5 ms, then delivers both bodies in reverse
+order. Each of seven interleaved runs uses one warm-up pair and 40 timed
+pairs. Pair latency excludes setup. Child CPU includes launch, TLS and
+warm-up. The Python server's CPU is excluded. No remote provider is used.

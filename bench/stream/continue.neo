@@ -1,0 +1,24 @@
+import "pkg:providers" as p
+import "std:json"
+import "std:io"
+
+; Compare rebuilding the array from children with appending validated bytes.
+private fn rebuild(a:Json,b:Json,c:Json)->JsonResult
+  = let xs=json_array_values(a) in let ys=json_array_values(b) in let zs=json_array_values(c) in
+    json_value_array(arr(i in 0..(len(xs)+len(ys)+len(zs)))
+      if i<len(xs) then xs[i] else if i-len(xs)<len(ys) then
+        check i-len(xs)>=0 && i-len(xs)<len(ys) in ys[i-len(xs)] else
+        check i-len(xs)-len(ys)>=0 && i-len(xs)-len(ys)<len(zs) in zs[i-len(xs)-len(ys)])
+effect fn main(rounds:i64,old:i64)->unit
+  = let data=file_read(0,8388608) in check data.ok in let input=json_parse(data.value) in check input.ok in
+    let extra=json_parse("[{\"kind\":\"new\"}]").value in let empty=json_parse("[ ]").value in
+    let out=loop(i=0,history=input.value) while i<rounds next(i+1,
+      let r=if old==1 then rebuild(history,extra,empty) else p::responses_continue_bounded(history,extra,empty,1000000,16777216) in
+      check r.ok in r.value) yield history in
+    let encoded=json_encode(out) in let count=json_array_len(out) in
+    let exact=p::responses_continue_bounded(out,empty,empty,count,len(encoded)) in
+    let small=p::responses_continue_bounded(out,empty,empty,count,len(encoded)-1) in
+    let few=p::responses_continue_bounded(out,empty,extra,count,16777216) in
+    let invalid=p::responses_continue_bounded(out,empty,json_value_int(0),100,100) in
+    check exact.ok && !small.ok && small.error.code==27 && !few.ok && few.error.code==27 && !invalid.ok && invalid.error.code==22 in
+    let printed=print_out(encoded) in check printed.ok in noop()

@@ -79,3 +79,53 @@ This small server advertises the 2025-06-18 tools profile, accepts
 progress, in-flight cancellation or HTTP listener. The client API is unchanged.
 
 See the [offline CPU comparison](../bench/stream/README.md) for measurements.
+
+## Multiplexed TLS sessions
+
+The [complete client fixture](../tests/provider_mux.neo) uses one session
+owner per origin. This API supports Responses (1), Messages (2) and chat
+completions (3). It preserves individual provider events.
+
+1. Create `provider_mux(host, port, idle_ms, limit)` and pass the current
+   state to `provider_mux_prepare(arena, mux, roots, deadline, stop)`
+   before a group of requests. Check `mux.session.ok`. The client offers
+   h2 and HTTP/1.1 over verified TLS. If the peer selects HTTP/1.1 or
+   omits ALPN, the same interface accepts one active request. The
+   configured HTTP/2 limit is clamped to 1 through 1,024. The peer's
+   settings may delay individual streams.
+2. Call `provider_mux_start(mux, provider, path, body, headers, deadline)`
+   per request. Save its logical `id` on success and always carry forward
+   the returned `mux`. Code 11 can indicate capacity exhaustion. Do not
+   spin on it. HTTP/2 admission queues work until the next driver step.
+   HTTP/1.1 sends the POST and waits for response headers at admission.
+3. While `provider_mux_active(mux)` is positive, call
+   `provider_mux_next(mux, deadline)`. Dispatch `events` by `id` and
+   check `done`, `ok` and `error` even if text arrived. A successful
+   step with id zero is connection bookkeeping. A connection error with
+   id zero lists affected logical IDs in `failed`. A refused stream or
+   GOAWAY may set `retry` when the request was unprocessed. The session
+   never replays requests. Drain siblings before preparing again.
+4. To cancel one request between driver steps, call
+   `provider_mux_cancel(mux, id, deadline)`. Expect terminal error 125.
+   HTTP/2 flushes a reset for a sent stream and preserves other requests.
+   On HTTP/1.1 this closes the transport. A connection failure can affect
+   all pending streams. The cancellation token and blocking I/O deadline
+   belong to the entire connection. Use an application scheduler for
+   separate request timers. Never run two drivers on the same connection.
+5. The idle probe and cancellation owner checks run on preparation with
+   no active streams. A dropped or draining transport is replaced on
+   the next preparation. Logical IDs increase across reconnects. Call
+   `provider_mux_disconnect` when done, before releasing the token or
+   arena. Explicit disconnect abandons outstanding work.
+
+## Validated array updates
+
+`responses_continue` joins validated JSON arrays in order. It retains
+internal whitespace, so applications should compare decoded values when
+their original inputs were formatted. The combined array still requires
+space proportional to its encoded length. For explicit limits use
+`responses_continue_bounded(input, items, outputs, max_items, max_bytes)`.
+It checks the resulting item count and encoded size before assembling
+the output. Code 27 means over budget. Code 22 means invalid inputs.
+The caller decides whether and how to reduce the input. No entries are
+silently discarded and no conversation storage is managed here.

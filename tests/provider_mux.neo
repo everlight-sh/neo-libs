@@ -1,0 +1,46 @@
+import "pkg:providers" as p
+import "std:https_client"
+import "std:arena"
+import "std:vec"
+import "std:fs"
+import "std:io"
+import "std:json"
+private fn text(events:Vec<p::ProviderEvent>)->Arr u8 _
+  = loop(i=0,out="") while i<vec_len(events) next(i+1,match vec_get(events,i) {
+      None=>out,Some(e)=>if str_equal(e.kind,"text") then concat(out,e.text) else out}) yield out
+private effect(fs,net,time,process) fn start(move state:p::ProviderMux,deadline:i64)->p::ProviderMuxStart
+  = p::provider_mux_start(state,3,"/chat","{}",p::chat_headers("key"),deadline)
+type Replay = {mux:p::ProviderMux,one:Arr u8 _,two:Arr u8 _,count:i64,failed:i64,retry:i64,steps:i64}
+private effect(fs,net,time,process) fn step(move r:Replay,deadline:i64,abort:bool)->Replay
+  = let e=p::provider_mux_next(r.mux,deadline) in
+    let m=if abort && r.steps==0 then (
+      let stopped=p::provider_mux_cancel(e.mux,2,deadline) in
+      check stopped.done && stopped.error.code==125 && p::provider_mux_active(stopped.mux)==1 in stopped.mux) else e.mux in
+    let word=text(e.events) in
+    Replay {mux=m,one=if e.id==1 then concat(r.one,word) else r.one,two=if e.id==2 then concat(r.two,word) else r.two,
+      count=r.count+(if e.ok && e.done then 1 else 0),failed=r.failed+vec_len(e.failed)+(if !e.ok && e.id!=0 then 1 else 0),
+      retry=r.retry+(if e.retry then 1 else 0),steps=r.steps+1}
+private effect(fs,net,time,process) fn drain(move m:p::ProviderMux,deadline:i64,abort:bool)->Replay
+  = loop(r=Replay {mux=m,one="",two="",count=0,failed=0,retry=0,steps=0})
+      while p::provider_mux_active(r.mux)>0 && r.steps<100 next(step(r,deadline,abort)) yield r
+effect(fs,net,env,time,process) fn main()->unit
+  = using arena=new_arena(8) in using stop=new_cancellation() in
+    let port=int_parse(cli_arg(1).value).value in let certificate=fs_read(cli_arg(2).value) in
+    let mode=cli_arg(3).value in let deadline=deadline_after(6000).value in
+    let roots=arr(i in 0..1) x509_parse(certificate.value) in
+    let initial=p::provider_mux("localhost",port,30000,2) in
+    let s=p::provider_mux_prepare(arena,initial,roots,deadline,stop) in check s.session.ok in
+    let h2=s.session.h2 in check h2!=str_equal(mode,"h1") in
+    let first=start(s,deadline) in check first.ok && first.id==1 in
+    let second=start(first.mux,deadline) in check second.ok==h2 in
+    let full=start(second.mux,deadline) in check !full.ok && full.error.code==11 in
+    let result=drain(full.mux,deadline,str_equal(mode,"cancel")) in
+    check p::provider_mux_active(result.mux)==0 in
+    let summary=concat(result.one,"/",result.two," ",int_text(result.count)," ",int_text(result.failed)," ",int_text(result.retry)) in
+    let again=str_equal(mode,"h1") || str_equal(mode,"reuse") || str_equal(mode,"recover") in
+    let final=if !again then result.mux else
+      let fresh=p::provider_mux_prepare(arena,result.mux,roots,deadline,stop) in check fresh.session.ok in
+      let more=start(fresh,deadline) in check more.ok && more.id==(if h2 then 3 else 2) in
+      let repeated=drain(more.mux,deadline,false) in check repeated.count==1 && repeated.failed==0 in repeated.mux in
+    let shown=print_out(concat(summary," ",int_text(final.session.opened),"\n")) in
+    let closed=p::provider_mux_disconnect(final) in check !closed.session.ok in noop()
