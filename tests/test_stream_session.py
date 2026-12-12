@@ -69,7 +69,7 @@ class StreamSession(unittest.TestCase):
                                 header, body = request(conn)
                                 self.assertEqual(body, b"{}")
                                 self.assertNotIn(b"connection: close", header.lower())
-                                data = b'data: {"type":"response.created","sequence_number":0,"response":{"id":"r"}}\n\ndata: {"type":"response.completed","sequence_number":1,"response":{"id":"r","status":"completed"}}\n\n'
+                                data = b'data: {"type":"response.created","sequence_number":0,"response":{"id":"r"}}\n\ndata: {"type":"response.output_text.delta","sequence_number":1,"delta":"hel"}\n\ndata: {"type":"response.output_text.delta","sequence_number":2,"delta":"lo"}\n\ndata: {"type":"response.completed","sequence_number":3,"response":{"id":"r","status":"completed"}}\n\n'
                                 extra = (
                                     b"Connection: close\r\n"
                                     if action == "close"

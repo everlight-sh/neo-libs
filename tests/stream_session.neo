@@ -16,9 +16,9 @@ private effect(fs,net,time,process) fn once(arena:Arena,move state:p::ProviderSe
     match s.connection {None=>let log=print_out(concat("connect ",s.error.message,"\n")) in s,Some(link)=>
       let io=http_tls_transport(link.socket,link.session) in
       let start=p::responses_http_start_keepalive(io,"localhost","/","{}",arr(i in 0..0) HttpHeader {name="",value=""},deadline) in
-      let read=loop(h=start) while h.ok && !h.done next(p::responses_http_read(h,deadline)) yield h in
+      let read=loop(h=start) while h.ok && !h.done next(p::responses_http_read_batch(h,deadline)) yield h in
       let h=p::responses_http_finish(read,deadline) in
-      let reusable=p::responses_http_reusable(h) in
+      let reusable=p::responses_http_reusable(h) in check !h.ok || h.stream.text_bytes==5 in
       let log=print_out(concat(int_text(s.opened),if h.ok then " ok" else " failed",if reusable then " keep\n" else " close\n")) in
       p::provider_return(s,h.ok && reusable)}
 effect(fs,env,net,time,process) fn main()->unit

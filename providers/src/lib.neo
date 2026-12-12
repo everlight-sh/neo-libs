@@ -11,11 +11,11 @@ import "std:vec"
 type ProviderCall = { index:i64,item:Arr u8 _,id:Arr u8 _,name:Arr u8 _,arguments:Arr u8 _,done:bool }
 type ProviderEvent = { kind:Arr u8 _,text:Arr u8 _,call:ProviderCall,value:Json }
 ; quick: the members a text delta needs (type, sequence_number, delta), read in one pass over the event without building a document.
-sealed type Responses = { response:Arr u8 _,sequence:i64,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,terminal:bool,failed:bool,quick:JsonFieldDecoder }
+sealed type Responses = { response:Arr u8 _,sequence:i64,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,terminal:bool,failed:bool,tail:Arr u8 _,quick:JsonFieldDecoder }
 type ProviderFeed = { state:Responses,events:Vec<ProviderEvent>,ok:bool,error:Error }
 fn responses_new() -> Responses
   = Responses { response="",sequence= -1,calls=vec_empty::<ProviderCall>(),items=vec_empty::<Json>(),text_bytes=0,terminal=false,failed=false,
-      quick=json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "sequence_number" else "delta") }
+      tail="",quick=json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "sequence_number" else "delta") }
 private fn provider_empty_call() -> ProviderCall = ProviderCall { index= -1,item="",id="",name="",arguments="",done=false }
 private fn provider_error(move state:Responses,code:i64,message:Arr u8 _) -> ProviderFeed
   = ProviderFeed { state=state with { failed=true,terminal=true },events=vec_empty::<ProviderEvent>(),ok=false,error=Error { code=code,message=message,position=0 } }
@@ -154,15 +154,28 @@ private fn responses_http_events<C>(move state:ResponsesHTTP<C>,events:Vec<SSEEv
       let fed=responses_event(state.stream,event) in
       let out=loop(j=0,out=state.events) while j<vec_len(fed.events) next(j+1,match vec_get(fed.events,j) { None => out,Some(e) => vec_push(out,e) }) yield out in
       state with { stream=fed.state,events=out,ok=fed.ok,error=fed.error } }) yield state
-effect(net,time,process) fn responses_http_read<C>(move state:ResponsesHTTP<C>,deadline:i64) -> ResponsesHTTP<C>
+private effect(net,time,process) fn responses_http_receive<C>(move state:ResponsesHTTP<C>,deadline:i64,coalesce:bool) -> ResponsesHTTP<C>
   = if !state.ok || state.done then state with { events=vec_empty::<ProviderEvent>() } else
     let reader=http_read_next_io(state.io,state.reader,deadline) in
     if !reader.ok then state with { reader=reader,ok=false,done=true,error=reader.error,events=vec_empty::<ProviderEvent>() } else
-    let fed=sse_feed(state.sse,reader.chunk,1048576) in
-    if !fed.ok then state with { reader=reader,ok=false,done=true,error=Error { code=27,message="SSE event limit",position=0 },events=vec_empty::<ProviderEvent>() } else
-    let current=responses_http_events(state with { reader=reader,sse=fed.state,events=vec_empty::<ProviderEvent>() },fed.events) in
+    let current=if coalesce then (
+      let batch=responses_feed(state.stream,state.sse,reader.chunk) in
+      state with {reader=reader,stream=batch.stream,sse=batch.sse,events=batch.events,ok=batch.ok,error=batch.error}) else (
+      let prior=state.stream in
+      let bytes=if len(prior.tail)==0 then reader.chunk else concat(prior.tail,reader.chunk) in
+      let fed=sse_feed(state.sse,bytes,1048576) in
+      if !fed.ok then state with { reader=reader,ok=false,done=true,error=Error { code=27,message="SSE event limit",position=0 },events=vec_empty::<ProviderEvent>() } else
+      responses_http_events(state with { reader=reader,stream=prior with {tail=""},sse=fed.state,events=vec_empty::<ProviderEvent>() },fed.events)) in
+    if !current.ok then current with {done=true} else
     if current.reader.done && !current.stream.terminal then current with { ok=false,done=true,error=Error { code=5,message="truncated provider stream",position=0 } } else
       current with { done=current.reader.done || current.stream.terminal || !current.ok }
+
+effect(net,time,process) fn responses_http_read<C>(move state:ResponsesHTTP<C>,deadline:i64) -> ResponsesHTTP<C>
+  = responses_http_receive(state,deadline,false)
+; Same lifecycle as responses_http_read. Adjacent text events may be combined
+; within a single read. No extra reads or delays to fill a batch.
+effect(net,time,process) fn responses_http_read_batch<C>(move state:ResponsesHTTP<C>,deadline:i64) -> ResponsesHTTP<C>
+  = responses_http_receive(state,deadline,true)
 
 ; ---- Shared by the decoders below ----
 private fn provider_text(doc:Json,name:Arr u8 _) -> BytesResult = json_text(json_get(doc,name).value)
@@ -554,3 +567,159 @@ fn provider_h2_feed(move input:ProviderH2,borrow event:Http2Event) -> ProviderH2
     loop(i=0,s=state with { sse=fed.state }) while s.ok && !h2_terminal(s) && i<vec_len(fed.events)
       next(i+1,match vec_get(fed.events,i) { None => s,Some(e) => h2_provider_event(s,e) })
       yield s with { done= !s.ok }
+
+; Coalesce adjacent text deltas already present in one HTTP read. No lookahead
+; into the next read. Unsupported layouts use the ordinary SSE and JSON path.
+private type ShortString = {end:i64,bits:i64,size:i64}
+private fn short_escape(c:i64)->i64
+  = if c==34 || c==92 || c==47 then c else if c==110 then 10 else if c==116 then 9 else
+    if c==114 then 13 else if c==98 then 8 else if c==102 then 12 else -1
+; The leading bytes of a short JSON string fit in one little-endian word.
+; Check every UTF-8 scalar before retaining its bytes. Unicode escapes,
+; long strings and truncated inputs go through the full decoder.
+private fn short_unit(borrow b:Arr u8 n,i:i64)->ShortString
+  = let c=str_byte(b,i) in
+    if c==92 then (let decoded=short_escape(str_byte(b,i+1)) in
+      ShortString {end=i+2,bits=decoded,size=if decoded<0 then 9 else 1}) else
+    if c<128 then ShortString {end=i+1,bits=c,size=if c<32 then 9 else 1} else
+    let width=json_utf8_width(b,i) in
+    let bits=if width==2 then bytes_le16(b,i) else if width==3 then bit_or(bytes_le16(b,i),shift_left(str_byte(b,i+2),16)) else
+      if width==4 then bytes_le32(b,i) else 0 in
+    ShortString {end=i+width,bits=bits,size=if width==0 then 9 else width}
+private fn short_string(borrow b:Arr u8 n,from:i64)->ShortString
+  = loop(i=from,used=0,bits=0) while used<8 && i<n && str_byte(b,i)!=34 next(
+      short_unit(b,i).end,used+short_unit(b,i).size,bit_or(bits,shift_left(short_unit(b,i).bits,used*8)))
+    yield ShortString {end=if used<=8 && str_byte(b,i)==34 then i+1 else -1,bits=bits,size=used}
+private type Delta = {end:i64,sequence:i64,bits:i64,size:i64}
+private fn no_delta()->Delta = Delta {end= -1,sequence= -1,bits=0,size=0}
+; Multiple spaces and tabs fall back to the full JSON reader.
+private fn delta_space(borrow b:Arr u8 _,at:i64)->i64
+  = if str_byte(b,at)==32 then at+1 else at
+private fn delta_lf(borrow b:Arr u8 _,at:i64)->i64
+  = if str_byte(b,at)==10 then at+1 else if str_byte(b,at)==13 && str_byte(b,at+1)==10 then at+2 else -1
+private type Member = {end:i64,sequence:i64,bits:i64,size:i64,typed:bool}
+; Compare the first eight bytes once per field. For a matching prefix,
+; verify the entire remainder including the closing quote and colon.
+private inline fn delta_key(borrow b:Arr u8 n,at:i64,word:i64,borrow k:Arr u8 m)->bool
+  = if m<8 || m>24 || at<0 || at>n-m || word!=bytes_le64(k,0) then false else
+    (m<=16 || bytes_le64(b,at+8)==bytes_le64(k,8)) && bytes_le64(b,at+(m-8))==bytes_le64(k,m-8)
+; ASCII metadata strings usually need no decoding. Stop at a quote,
+; backslash, control byte or non-ASCII byte. As in std:json, only the
+; lowest marked byte is used because a subtraction can borrow.
+private inline fn delta_zero(word:i64)->i64
+  = bit_and(bit_and(wrapping_sub(word,72340172838076673),bit_xor(word,-1)),-9187201950435737472)
+private inline fn delta_special(word:i64)->i64
+  = bit_or(bit_or(delta_zero(bit_xor(word,2459565876494606882)),delta_zero(bit_xor(word,6655295901103053916))),
+      bit_or(bit_and(word,-9187201950435737472),delta_zero(bit_and(word,-2242545357980376864))))
+private inline fn delta_plain(borrow b:Arr u8 n,start:i64)->i64
+  = if str_byte(b,start)!=34 then -1 else
+    let at=loop(i=start+1,done=false) while !done && i<=n-8 next(
+      i+count_trailing_zeros(delta_special(bytes_le64(b,i)))/8,delta_special(bytes_le64(b,i))!=0) yield i in
+    if str_byte(b,at)==34 then at+1 else -1
+; Metadata never enters a text event. Consume known scalar fields only
+; after validating their entire JSON value. Nested values use the full parser.
+private inline fn delta_metadata(borrow b:Arr u8 n,at:i64,word:i64)->i64
+  = if delta_key(b,at,word,"\"logprobs\":") then (
+      let start=delta_space(b,at+len("\"logprobs\":")) in
+      if bytes_match_at(b,start,"[]") then start+2 else -1) else
+    let index=if delta_key(b,at,word,"\"output_index\":") then len("\"output_index\":") else
+      if delta_key(b,at,word,"\"content_index\":") then len("\"content_index\":") else 0 in
+    if index>0 then (
+      let start=delta_space(b,at+index) in let value=str_byte(b,start) in
+      if value==48 then start+1 else if json_digit(value) then json_digits(b,start+1) else -1) else
+    let width=if delta_key(b,at,word,"\"item_id\":") then len("\"item_id\":") else
+      if delta_key(b,at,word,"\"obfuscation\":") then len("\"obfuscation\":") else 0 in
+    if width==0 then -1 else
+    delta_plain(b,delta_space(b,at+width))
+private inline fn delta_member(borrow b:Arr u8 n,m:Member)->Member
+  = let at=delta_space(b,m.end) in
+    if at<0 || at>n-8 then m with {end= -1} else
+    let word=bytes_le64(b,at) in
+    if word==bytes_le64("\"delta\":",0) && m.size<0 then (
+      let start=delta_space(b,at+8) in
+      let text=short_string(b,start+1) in
+      m with {end=if str_byte(b,start)==34 then text.end else -1,bits=text.bits,size=text.size}) else
+    if bit_and(word,72057594037927935)==bytes_le64("\"type\":\0",0) && !m.typed then (
+      let start=delta_space(b,at+7) in let kind="\"response.output_text.delta\"" in
+      m with {typed=true,end=if bytes_match_at(b,start,kind) then start+len(kind) else -1}) else
+    if m.sequence<0 && delta_key(b,at,word,"\"sequence_number\":") then (
+      let start=delta_space(b,at+len("\"sequence_number\":")) in
+      loop(j=start,num=0) while j-start<18 && json_digit(str_byte(b,j)) next(j+1,num*10+(str_byte(b,j)-48))
+      yield m with {end=if j==start || j>start+1 && str_byte(b,start)==48 then -1 else j,sequence=num}) else
+    m with {end=delta_metadata(b,at,word)}
+private inline fn delta_fields(borrow b:Arr u8 n,at:i64,previous:i64)->Delta
+  = let label="event: response.output_text.delta" in
+    let pos=if str_byte(b,at)==101 && bytes_match_at(b,at,label) then delta_lf(b,at+len(label)) else at in
+    if !bytes_match_at(b,pos,"data:") then no_delta() else
+    let start=delta_space(b,pos+5) in
+    if str_byte(b,start)!=123 then no_delta() else
+    let first=Member {end=start+1,sequence= -1,bits=0,size= -1,typed=false} in
+    let last=loop(field=first,count=0) while field.end>0 && count<12 && (count==0 || str_byte(b,field.end)==44)
+      next(delta_member(b,field with {end=if count==0 then field.end else field.end+1}),count+1) yield field in
+    let close=delta_space(b,last.end) in
+    if last.sequence<=previous || !last.typed || last.size<0 || str_byte(b,close)!=125 then no_delta() else
+    let line=delta_lf(b,delta_space(b,close+1)) in let end=if line<0 then -1 else delta_lf(b,line) in
+    Delta {end=if end-at<=1048576 then end else -1,sequence=last.sequence,bits=last.bits,size=last.size}
+; Compact type-first events can consume adjacent fixed tokens together.
+; On a layout change, use the order-independent member reader instead.
+private fn delta(borrow b:Arr u8 n,at:i64,previous:i64)->Delta
+  = let head="data: {\"type\":\"response.output_text.delta\",\"sequence_number\":" in
+    if !bytes_match_at(b,at,head) then delta_fields(b,at,previous) else
+    let start=at+len(head) in
+    loop(j=start,num=0) while j-start<18 && json_digit(str_byte(b,j)) next(j+1,num*10+(str_byte(b,j)-48))
+    yield if j==start || num<=previous || j>start+1 && str_byte(b,start)==48 then no_delta() else
+    if !bytes_match_at(b,j,",\"delta\":\"") then delta_fields(b,at,previous) else
+    let text=short_string(b,j+len(",\"delta\":\"")) in
+    if text.end<0 then no_delta() else
+    if str_byte(b,text.end)==44 then delta_fields(b,at,previous) else
+    let end=if bytes_match_at(b,text.end,"}\n\n") then text.end+3 else if bytes_match_at(b,text.end,"}\r\n\r\n") then text.end+5 else -1 in
+    Delta {end=end,sequence=num,bits=text.bits,size=text.size}
+private type Run = {end:i64,sequence:i64,text:Arr u8 _}
+private fn delta_run(borrow b:Arr u8 n,at:i64,previous:i64,limit:i64)->Run
+  = let first=delta(b,at,previous) in
+    if first.end<0 then Run {end=at,sequence=previous,text=""} else
+    ; A short record consumes over 64 bytes on the wire and contributes
+    ; at most 8 bytes of text. Bound scratch space even for large HTTP reads.
+    let capacity=if n-at>65536 then 8192 else (n-at)/8 in check capacity>=0 in
+    loop(d=first,out=arr(k in 0..capacity+8) u8(0),used=0,i=at,seq=previous)
+      while d.end>i && used<capacity && used+d.size<=limit next(delta(b,d.end,d.sequence),byte_write_le(out,used,d.bits,8),used+d.size,d.end,d.sequence)
+    yield Run {end=i,sequence=seq,text=str_slice(out,0,used)}
+
+type ResponsesBatch = {sse:SSE,stream:Responses,events:Vec<ProviderEvent>,ok:bool,error:Error}
+private type BatchCursor = {at:i64,batch:ResponsesBatch}
+private cold fn batch_slow(move c:BatchCursor,borrow b:Arr u8 n)->BatchCursor
+  = let s=c.batch in
+    let end=loop(i=c.at) while i<n && !(str_byte(b,i)==10 && (i==c.at || str_byte(b,i-1)==10)) next(i+1) yield if i<n then i+1 else n in
+    let fed=sse_feed(s.sse,str_slice(b,c.at,end),1048576) in
+    if !fed.ok then BatchCursor {at=n,batch=s with {ok=false,error=Error {code=27,message="SSE event limit",position=0}}} else
+    let batch=loop(i=0,acc=s with {sse=fed.state}) while acc.ok && i<vec_len(fed.events) next(i+1,
+      match vec_get(fed.events,i) {None=>acc,Some(e)=>
+        let f=responses_event(acc.stream,e) in
+        let events=loop(j=0,out=acc.events) while j<vec_len(f.events) next(j+1,match vec_get(f.events,j) {None=>out,Some(ev)=>vec_push(out,ev)}) yield out in
+        acc with {stream=f.state,ok=f.ok,error=f.error,events=events}}) yield acc in
+    BatchCursor {at=end,batch=batch}
+private fn batch_step(move c:BatchCursor,borrow b:Arr u8 n)->BatchCursor
+  = let s=c.batch in let h=s.sse in let r=s.stream in
+    if len(r.response)==0 || r.terminal || r.failed || !h.started || h.failed || h.skip_lf || h.has_data || len(h.pending)>0 || len(h.event)>0
+      then batch_slow(c,b) else
+    let run=delta_run(b,c.at,r.sequence,1048576-r.text_bytes) in
+    if run.end==c.at then (
+      ; Hold a partial data line only when dispatch is impossible. A CR
+      ; can itself terminate a line, so leave CR handling to std:sse.
+      if n-c.at>256 then batch_slow(c,b) else
+      let tail=str_slice(b,c.at,n) in
+      if str_find(tail,"\r").present || str_find(tail,"\n\n").present then batch_slow(c,b) else
+      BatchCursor {at=n,batch=s with {stream=r with {tail=tail}}}) else
+    let e=ProviderEvent {kind="text",text=run.text,call=provider_empty_call(),value=json_value_null()} in
+    BatchCursor {at=run.end,batch=s with {stream=r with {sequence=run.sequence,text_bytes=r.text_bytes+len(run.text)},events=vec_push(s.events,e)}}
+private fn batch_parse(move stream:Responses,move sse:SSE,borrow b:Arr u8 n)->ResponsesBatch
+  = let valid= !sse.failed && !stream.failed in
+    let start=ResponsesBatch {sse=sse,stream=stream,events=vec_empty::<ProviderEvent>(),ok=valid,
+      error=if valid then no_error() else Error {code=9,message="provider stream already failed",position=0}} in
+    loop(c=BatchCursor {at=0,batch=start}) while c.batch.ok && c.at<n next(batch_step(c,b)) yield c.batch
+
+; Feed body bytes in order, carrying both returned states. Only adjacent
+; text can be merged. On EOF require stream.terminal and a successful batch.
+fn responses_feed(move stream:Responses,move sse:SSE,borrow b:Arr u8 n)->ResponsesBatch
+  = if len(stream.tail)==0 then batch_parse(stream,sse,b) else
+    let joined=concat(stream.tail,b) in batch_parse(stream with {tail=""},sse,joined)

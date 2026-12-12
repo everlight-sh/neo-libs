@@ -6,6 +6,7 @@ import random
 import resource
 import statistics
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -30,17 +31,43 @@ def fixture(count):
     return body.encode(), "".join(pieces[:count]).encode()
 
 
+def metadata_fixture(count):
+    """Same text with item information, variable field order and spacing."""
+    plain, expected = fixture(count)
+    chunks = []
+    rng = random.Random(4837)
+    for line in plain.split(b"\n\n"):
+        if not line:
+            continue
+        event = json.loads(line[6:])
+        if "delta" in event:
+            event.update(
+                item_id="msg_1234567890",
+                output_index=0,
+                content_index=0,
+                logprobs=[],
+                obfuscation=f"{rng.getrandbits(48):012x}",
+            )
+            pairs = list(event.items())
+            rng.shuffle(pairs)
+            event = dict(pairs)
+        chunks.append("data: " + json.dumps(event, ensure_ascii=False) + "\n\n")
+    return "".join(chunks).encode(), expected
+
+
 def cpu():
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
 
 
 def main():
+    metadata = sys.argv[1:] == ["--metadata"]
+    prefix = "metadata-" if metadata else ""
     results = {}
     rng = random.Random(222)
     for count, rounds in [(199, 500), (298, 350), (4096, 25)]:
-        data, expected = fixture(count)
-        Path(f"{count}.sse").write_bytes(data)
+        data, expected = metadata_fixture(count) if metadata else fixture(count)
+        Path(f"{prefix}{count}.sse").write_bytes(data)
         raw = {k: [] for k in ("neo", "rust", "go")}
         for trial in range(10):
             order = list(raw)
@@ -70,7 +97,7 @@ def main():
             raw_cpu_us=raw,
         )
         print(count, medians, flush=True)
-    Path("results.json").write_text(json.dumps(results, indent=2) + "\n")
+    Path(prefix + "results.json").write_text(json.dumps(results, indent=2) + "\n")
 
 
 if __name__ == "__main__":

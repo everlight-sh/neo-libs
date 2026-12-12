@@ -1,0 +1,35 @@
+import "pkg:providers" as p
+import "std:io"
+import "std:sse"
+import "std:vec"
+
+; Compare observable events after joining neighboring text, plus the state
+; used by subsequent tool continuations. The oracle uses the unbatched API.
+private fn append_events(move trace:Arr u8 _,events:Vec<p::ProviderEvent>)->Arr u8 _
+  = loop(j=0,out=trace) while j<vec_len(events) next(j+1,
+      match vec_get(events,j) {None=>out,Some(e)=>
+        if str_equal(e.kind,"text") then concat(out,e.text) else
+        concat(out,"\x00",e.kind,"/",e.call.id,"/",e.call.arguments,"/",json_encode(e.value),"\x00")}) yield out
+private fn result(ok:bool,stream:p::Responses,trace:Arr u8 _)->Arr u8 _
+  = if !ok then "error" else concat(if stream.terminal then "complete" else "partial",
+      "/",int_text(stream.sequence),"/",int_text(stream.text_bytes),"/",json_encode(p::responses_items(stream)),"/",trace)
+private fn reference(raw:Arr u8 _)->Arr u8 _
+  = let feed=sse_feed(sse_new(),raw,1048576) in
+    loop(i=0,ok=feed.ok,r=p::responses_new(),trace="") while ok && i<vec_len(feed.events)
+      next(i+1,match vec_get(feed.events,i) {None=>false,Some(e)=>p::responses_event(r,e).ok},
+        match vec_get(feed.events,i) {None=>r,Some(e)=>p::responses_event(r,e).state},
+        match vec_get(feed.events,i) {None=>trace,Some(e)=>append_events(trace,p::responses_event(r,e).events)})
+      yield result(ok,r,trace)
+private fn split(borrow raw:Arr u8 n,first:i64,width:i64)->Arr u8 _
+  = let begin=p::responses_feed(p::responses_new(),sse_new(),str_slice(raw,0,first)) in
+    loop(i=first,b=begin,trace="") while b.ok && i<n next(i+width,
+      p::responses_feed(b.stream,b.sse,str_slice(raw,i,if i+width<n then i+width else n)),append_events(trace,b.events))
+      yield result(b.ok,b.stream,append_events(trace,b.events))
+effect(fs,env) fn main()->i64
+  = let raw=file_read(0,4194304).value in let n=len(raw) in let expected=reference(raw) in
+    let small=n<=8192 in
+    let verified=loop(i=0,ok=true) while ok && i<=(if small then n else 0)
+      next(i+1,str_equal(expected,split(raw,i,n+1))) yield ok in
+    if !verified then -1 else if small && !str_equal(expected,split(raw,0,1)) then -2 else
+    if !str_equal(expected,split(raw,0,4096)) then -3 else
+    if str_equal(expected,"error") then 1 else if str_starts(expected,"complete") then 2 else 3

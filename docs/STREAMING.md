@@ -32,6 +32,28 @@ A sequential HTTP/1.1 client can reuse one verified TLS connection per origin.
 If a peer closes after the idle probe, the request can fail. The session
 never replays a POST. The caller decides when a retry is safe.
 
+## Batching text within a read
+
+When the consumer wants the assembled answer, call
+`responses_http_read_batch(state, deadline)` in place of
+`responses_http_read(state, deadline)`. It can combine consecutive short text
+deltas from one read. It never waits for another network read to fill a batch.
+Non-text events retain their order. Use the original reader when measuring
+individual deltas or recording the provider's original event boundaries.
+
+For callers that supply their own HTTP body chunks, initialize `responses_new()`
+and `sse_new()`, then call `responses_feed(stream, sse, bytes)` per chunk.
+Always carry forward both returned states. Consume the returned events after
+checking `ok`. Reject EOF unless the final stream is terminal and successful.
+The [replay program](../bench/stream/replay.neo) shows the full loop.
+Keep using the same API throughout a body because it can retain a partial line.
+
+The fast path checks the response lifecycle, increasing sequence numbers,
+short JSON strings and UTF-8, and the total text limit. It packs up to eight
+decoded bytes per text delta. Longer deltas, Unicode escapes, complex metadata,
+multi-line SSE and tool calls use the general decoder. Differential tests
+compare text, ordered tool events and continuation state across chunk splits.
+
 ## Tool timing and authorization
 
 For Responses, an `item_done` event may carry a finished call in `event.call`.
