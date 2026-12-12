@@ -30,7 +30,7 @@ Over HTTP (Streamable HTTP, revisions 2025-06-18 and 2025-03-26) the same
 calls are `mcp_http_new(url,roots,headers)`, `mcp_http_initialize`,
 `mcp_http_tools_list`, `mcp_http_tools_call`, `mcp_http_request`,
 `mcp_http_notify`, `mcp_http_take_notifications` and `mcp_http_close`; each takes
-the arena that owns the connection. Every message is a POST; the answer is
+the arena that owns the connection. Each new request uses POST. The answer is
 read as JSON or as an event stream, up to the response. The session id and the
 negotiated protocol version go with every later message, and `mcp_http_close`
 ends the session with DELETE. A ping the server sends inside a stream is
@@ -39,8 +39,10 @@ supported". `error.code` 2 means the server no longer knows the session
 (initialize again) and 13 that it wants credentials, which go in `headers`.
 The connection is kept between messages and replaced after 10 s idle, after a
 stream the server leaves open, or when the server closes it; a request is
-never sent twice. Not supported: the GET stream for messages the server sends
-on its own, resumption, the older HTTP+SSE transport and an OAuth flow.
+never sent twice. Use `mcp_http_resume` for GET with Last-Event-ID after an
+incomplete response and `mcp_http_bearer` to replace HTTPS credentials.
+There is no unsolicited GET stream or automatic token acquisition.
+See [new profiles](NEXT.md) for pipelines, media, WebRTC and HTTP/2.
 
 MCP frames are newline-delimited and bounded to 1 MiB. At most 64 notifications
 can be retained and 256 interleaved messages processed for one response. Stderr
@@ -147,8 +149,8 @@ handshake. Control events remain observable. `1006` reports abnormal EOF;
 standard transport error conventions.
 
 Message limits are caller-selected, 1 byte through 16 MiB. The live sender emits
-complete messages, not application-generated continuation fragments. No
-compression is negotiated; a subprotocol only on the server side, by the caller. TLS trust/authentication is supplied
+complete messages. The optional no-context compression codec requires
+separate negotiation. The caller chooses server subprotocols. TLS trust/authentication is supplied
 by the caller's `HttpIO`; plain TCP is not authenticated transport.
 
 ## Realtime sessions
@@ -208,7 +210,7 @@ or replay-state commitment. Aliases through references share the same history.
 
 SRTCP uses the encrypted E bit, a 31-bit index and separate replay history. The
 compound RTCP structure is validated. These profiles do not establish keys or
-peer identity: DTLS-SRTP is still missing. Do not use an unauthenticated STUN
+peer identity. Use the authenticated DTLS session in `webrtc` for key export. Do not use an unauthenticated STUN
 packet or a caller-chosen key as proof of WebRTC peer authentication.
 
 ## Standard-library crypto

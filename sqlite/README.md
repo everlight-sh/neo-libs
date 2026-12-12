@@ -51,9 +51,9 @@ Several changes to one table go together: `sqlite_batch(db,table)`, then
 write lays the whole file out again, compactly. The cost of a write is the
 size of the database, not of the change. That suits settings, state and logs
 of a few megabytes written in batches; for a busy or large database use a
-server (the `postgres` package). Nothing here locks the file or keeps a
-journal: save by writing a temporary file and renaming it, and let one
-process write.
+server (the `postgres` package). For cooperating Neo writers use `sqlite_transaction`.
+It takes the companion lock, checks for sidecars and commits via fsync and
+atomic replacement. Never mix this with active native SQLite writers.
 
 Not written: a database that has an index (`CREATE INDEX`, `UNIQUE`, or a
 `PRIMARY KEY` that is not one `INTEGER` column), `WITHOUT ROWID` tables, WAL
@@ -71,8 +71,8 @@ tables, views, user version and application id after a change here.
 
 Not provided: SQL queries; indexes (rows are found by rowid or by
 scanning); `WITHOUT ROWID` tables (an error); UTF-16 databases (an error);
-the `-wal` file of a database in WAL mode, so changes not yet checkpointed
-are not seen; views and triggers. The whole file is held in memory.
+live WAL or checkpointing, views and triggers. For a stable, matching database
+and WAL capture use `sqlite_open_wal` to read through the last valid commit. The whole file is held in memory.
 
 A file that is not a database, or whose pages do not fit together, gives
 `ok` false with a message. Page numbers, cell pointers, overflow chains and

@@ -21,8 +21,10 @@ automatically.
 Rows are JSON objects with string or null values, preserving exact decimal and
 large integer representations. Alias duplicate column names. There is one
 outstanding operation per connection. Frames, columns and row output are bounded.
-There is no MD5 auth, SASLprep for non-ASCII passwords, COPY, replication,
-binary-column format, ORM, migration planner or cancellation protocol.
+Use `pg_query_binary` for caller-encoded parameters and text results.
+`pg_copy_in` and `pg_copy_out` accept a single trusted COPY statement and
+at most 16 MiB of data. MD5, SASLprep, replication, binary result columns,
+ORM, migrations and cancellation are outside this profile.
 
 `pg_select`, `pg_insert`, `pg_update` and `pg_delete` build sealed `PGStatement`
 values; execute them with `pg_execute`. Table/column identifiers are quoted and
@@ -52,3 +54,7 @@ These checks used a disposable local container, not production data. Build with
 `build/postgres-real PORT` against a loopback server configured with test database
 and user `test`, test password `pencil`, and SCRAM host authentication. TLS and
 production-server deployment were not exercised by this real-server fixture.
+
+The extended fixture also passed on Linux x86-64 against a disposable
+PostgreSQL 17.12 server. It verifies binary int4 and bytea parameters, COPY
+with Unicode and NULLs, a rejected COPY row, and subsequent pool admission.

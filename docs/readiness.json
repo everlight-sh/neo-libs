@@ -6,10 +6,13 @@
     {
       "id": "language-foundations",
       "status": "implemented-profile",
-      "profile": "Generic callbacks, scoped resources, cancellation, kernel poll reactor, TCP/UDP, buffers; explicit cooperative tasks, no M:N scheduler",
+      "profile": "Effectful captures, scoped resources, cancellation, reactor, budgeted cooperative tasks and bounded file jobs. No M:N scheduler",
       "sources": [
         "std:reactor",
-        "std:buffer"
+        "std:buffer",
+        "std:callback",
+        "std:task",
+        "std:async_file"
       ],
       "tests": [
         "tests/test_network.py"
@@ -29,7 +32,7 @@
     {
       "id": "mcp-stdio",
       "status": "implemented-profile",
-      "profile": "Sequential initialize/tools/list/tools/call/ping/notification profile",
+      "profile": "Initialize, tools, ping, notifications and bounded out-of-order pipelines",
       "sources": [
         "mcp/src/lib.neo"
       ],
@@ -40,7 +43,7 @@
     {
       "id": "mcp-http",
       "status": "implemented-profile",
-      "profile": "Streamable HTTP over plain TCP or TLS 1.3: JSON and event-stream answers, session ids; no server-initiated stream, SSE resumption or redirects",
+      "profile": "Streamable HTTP, explicit GET resumption and HTTPS bearer replacement. No automatic authorization or unsolicited event feed",
       "sources": [
         "mcp/src/lib.neo"
       ],
@@ -51,30 +54,32 @@
     {
       "id": "websocket-client",
       "status": "implemented-profile",
-      "profile": "Live TCP/TLS, masking, fragmentation, control/close/deadline; no compression/subprotocol/reconnect",
+      "profile": "TCP/TLS frames, fragmentation and opt-in permessage-deflate with both contexts reset. Caller negotiates and reconnects",
       "sources": [
         "websocket/src/lib.neo"
       ],
       "tests": [
-        "tests/test_websocket_live.py"
+        "tests/test_websocket_live.py",
+        "tests/test_ws_compress.py"
       ]
     },
     {
       "id": "provider-coverage",
       "status": "implemented-profile",
-      "profile": "Streaming decoders, requests and continuations for OpenAI Responses, Anthropic Messages and chat completions; one HTTP driver with kept connections and refusal bodies; realtime sessions over WebSocket. No live-provider run in the test set",
+      "profile": "Responses, Messages and chat completion streams with HTTP/1.1 and caller-driven HTTP/2. Realtime over WebSocket. Local peer tests only",
       "sources": [
         "providers/src/lib.neo"
       ],
       "tests": [
         "tests/test_protocols.py",
-        "tests/test_providers_more.py"
+        "tests/test_providers_more.py",
+        "tests/test_provider_h2.py"
       ]
     },
     {
       "id": "tls-pkix",
       "status": "partial",
-      "profile": "TLS1.3 X25519/ChaCha20 SHA256 with RSA/P256 issuer chains; no broad cipher/group/PKIX/platform trust coverage",
+      "profile": "TLS 1.3 AES-GCM and ChaCha20, X25519 and selected issuer chains. Limited cipher, group and platform trust coverage",
       "sources": [
         "std:tls",
         "std:p256"
@@ -88,7 +93,7 @@
     {
       "id": "audio-g711-rtp",
       "status": "implemented-profile",
-      "profile": "PCM/G711, RTP wire/reorder compatibility; no broad recording/resampling engine",
+      "profile": "PCM, G.711, G.722, selected resampling rates and RTP reorder. No device driver",
       "sources": [
         "audio/src/lib.neo",
         "rtp/src/lib.neo"
@@ -99,13 +104,15 @@
     },
     {
       "id": "opus-codec",
-      "status": "missing",
-      "profile": "Encoded packet framing exists; PCM encoder/decoder, SILK/CELT, PLC/FEC and conformance remain",
+      "status": "partial",
+      "profile": "Fixed SILK 8 kHz mono 10 ms packets. No arbitrary Opus decode, CELT, PLC or FEC",
       "sources": [
-        "opus-packet/src/lib.neo"
+        "opus-packet/src/lib.neo",
+        "audio/src/opus_nb.neo"
       ],
       "tests": [
-        "tests/test_media.py"
+        "tests/test_media.py",
+        "tests/test_opus_nb.py"
       ]
     },
     {
@@ -146,20 +153,28 @@
     {
       "id": "sdp-sctp-webrtc",
       "status": "partial",
-      "profile": "SDP parse/write and audio offer/answer exist (sdp); SCTP/data channels, PeerConnection orchestration and browser interop remain",
+      "profile": "Audio SDP, one nominated ICE/DTLS component with fingerprint verification, SRTP export and one active ordered SCTP channel. No browser interop or general SCTP",
       "sources": [
-        "sdp/src/lib.neo"
+        "sdp/src/lib.neo",
+        "webrtc/src/lib.neo",
+        "webrtc/src/channel.neo"
       ],
       "tests": [
-        "tests/test_sdp.py"
+        "tests/test_sdp.py",
+        "tests/test_peer.py",
+        "tests/test_channel.py"
       ]
     },
     {
       "id": "full-duplex-session",
-      "status": "missing",
-      "profile": "Persistent paced audio/control, backpressure, interruption, lifecycle/recovery and concurrent tools",
-      "sources": [],
-      "tests": []
+      "status": "partial",
+      "profile": "Bounded input and output queues, timed frames, interruption and reconnect generations. Host supplies devices and scheduling. Live concurrent tools remain unverified",
+      "sources": [
+        "realtime/src/lib.neo"
+      ],
+      "tests": [
+        "tests/test_realtime_audio.py"
+      ]
     },
     {
       "id": "production-security-readiness",
@@ -167,6 +182,17 @@
       "profile": "Independent crypto/protocol review, wider interop and sustained adversarial/load validation",
       "sources": [],
       "tests": []
+    },
+    {
+      "id": "mp3-codec",
+      "status": "partial",
+      "profile": "MPEG-1 Layer III fixed mono 48 kHz, 160 kb/s. No general file decode",
+      "sources": [
+        "audio/src/mp3.neo"
+      ],
+      "tests": [
+        "tests/test_mp3.py"
+      ]
     }
   ]
 }

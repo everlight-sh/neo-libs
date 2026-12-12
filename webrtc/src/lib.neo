@@ -1,0 +1,54 @@
+import "channel.neo"
+import "pkg:ice" as ice
+import "pkg:srtp" as media
+import "std:dtls"
+import "std:strings"
+import "std:arena"
+
+; One nominated UDP component, one authenticated DTLS session. Signalling
+; supplies ICE credentials, candidates and an authenticated SHA-256 fingerprint.
+; The host owns the sockets, clock, random transaction IDs and packet pacing.
+sealed type Peer = {agent:ice::IceAgent,tls:Dtls,expected:Arr u8 _,verified:bool,failed:bool}
+type PeerStep = {peer:Peer,local:i64,host:Arr u8 _,port:i64,send:Arr u8 _,data:Arr u8 _,protected_media:Arr u8 _}
+type PeerMedia = {outgoing:Ref<media::SRTP>,incoming:Ref<media::SRTP>}
+fn peer_new(agent:ice::IceAgent,identity:DtlsIdentity,client:bool,entropy:Arr u8 n,expected:Arr u8 k)->Peer
+  = Peer {agent=agent,tls=if client then dtls_client(identity,entropy) else dtls_server(identity,entropy),
+      expected=expected,verified=false,failed= !identity.ok || n!=64 || k!=95}
+fn peer_connected(peer:Peer)->bool = !peer.failed && peer.verified && dtls_connected(peer.tls) && ice::ice_route(peer.agent).ok
+private fn pc_step(peer:Peer)->PeerStep
+  = let route=ice::ice_route(peer.agent) in PeerStep {peer=peer,local=route.local,host=route.host,port=route.port,send="",data="",protected_media=""}
+private fn pc_tls(peer:Peer,step:DtlsStep)->PeerStep
+  = let connected=dtls_connected(step.state) in
+    let bad=dtls_failed(step.state) || (connected && !peer.verified && !str_equal(dtls_peer_fingerprint(step.state),peer.expected)) in
+    let result=pc_step(peer with {tls=step.state,verified=connected && !bad,failed=bad}) in
+    if bad then result else result with {send=step.send,data=if connected then step.data else ""}
+fn peer_tick(peer:Peer,now:i64,transaction:Arr u8 n)->PeerStep
+  = if peer.failed || n!=12 then pc_step(peer) else
+    let check_pair=ice::ice_next(peer.agent,now,transaction) in
+    let p=peer with {agent=check_pair.agent,failed=check_pair.agent.state==3} in
+    if p.failed then pc_step(p) else if check_pair.send then
+      pc_step(p) with {local=check_pair.local,host=check_pair.host,port=check_pair.port,send=check_pair.bytes} else
+    if !ice::ice_route(p.agent).ok then pc_step(p) else
+    pc_tls(p,if p.tls.phase==0 then dtls_start(p.tls,now) else dtls_tick(p.tls,now))
+fn peer_receive(peer:Peer,local:i64,host:Arr u8 _,port:i64,wire:Arr u8 n,now:i64)->PeerStep
+  = if peer.failed || n==0 || n>65535 then pc_step(peer) else
+    let first=str_byte(wire,0) in
+    if first<4 then (let stun=ice::ice_receive(peer.agent,local,wire,host,port,now) in
+      pc_step(peer with {agent=stun.agent}) with {local=local,host=host,port=port,send=stun.reply}) else
+    let route=ice::ice_route(peer.agent) in
+    if !route.ok || route.local!=local || route.port!=port || !str_equal(host,route.host) then pc_step(peer) else
+    if first>=20 && first<=63 then pc_tls(peer,dtls_receive(peer.tls,wire,now)) else
+    if first>=128 && first<=191 && peer_connected(peer) then pc_step(peer) with {protected_media=wire} else pc_step(peer)
+fn peer_send(peer:Peer,packet:Arr u8 n)->PeerStep
+  = if !peer_connected(peer) || n<1 || n>16384 then pc_step(peer) else pc_tls(peer,dtls_send(peer.tls,packet))
+fn peer_close(peer:Peer)->PeerStep
+  = if !peer_connected(peer) then pc_step(peer with {failed=true,verified=false}) else
+    let close=dtls_close(peer.tls) in pc_step(peer with {tls=close.state,verified=false,failed=true}) with {send=close.send}
+; Create once per negotiated SSRC pair. Reuse these contexts for the
+; session, including their packet indexes and replay windows.
+effect(fs,net,process) fn peer_media(arena:Arena,peer:Peer,local_ssrc:i64,remote_ssrc:i64)->PeerMedia
+  = check peer_connected(peer) in let keys=dtls_srtp(peer.tls) in check keys.ok in
+    let client=peer.tls.client in
+    using outgoing=media::srtp_new(arena,if client then keys.client_key else keys.server_key,if client then keys.client_salt else keys.server_salt,local_ssrc) in
+    using incoming=media::srtp_new(arena,if client then keys.server_key else keys.client_key,if client then keys.server_salt else keys.client_salt,remote_ssrc) in
+    PeerMedia {outgoing=adopt(outgoing,arena),incoming=adopt(incoming,arena)}

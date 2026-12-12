@@ -1,3 +1,4 @@
+import "std:option"
 import "pkg:redis" as rd
 import "std:socket_transport"
 import "std:strings"
@@ -15,8 +16,17 @@ effect fn main(port:i64) -> unit
     using arena=new_arena(4) in let cancel_ref=adopt(cancellation,arena) in let socket_ref=adopt(socket,arena) in
     let t=deadline.value in
     let c=rd::redis_connection(http_plain_transport(socket_ref,cancel_ref)) in
-    let ping=rd::redis_ping(c,t) in let a=expect("ping",ping.ok && rd::redis_kind(ping.value)==2 && str_equal(rd::redis_text(ping.value),"PONG")) in
-    let denied=rd::redis_get(ping.connection,"locked",t) in
+    check rd::redis_slot("123456789")==12739 && rd::redis_slot("a{123456789}b")==12739 in
+    let route=rd::redis_redirect(Error {code=1,message="ASK 12739 example.org:7001",position=0},"123456789") in
+    check route.ok && route.ask && route.port==7001 && str_equal(route.host,"example.org") in
+    check !rd::redis_redirect(Error {code=1,message="MOVED 2 example.org:7001",position=0},"123456789").ok in
+    let waiting=rd::redis_send(c,words("PING"),t) in
+    let pool=rd::redis_pool::<PlainHTTPCapture>(1) in
+    check !rd::redis_pool_put(pool,waiting).accepted in
+    let ping=rd::redis_receive(waiting,t) in let a=expect("ping",ping.ok && rd::redis_kind(ping.value)==2 && str_equal(rd::redis_text(ping.value),"PONG")) in
+    let saved=rd::redis_pool_put(pool,ping.connection) in check saved.accepted in
+    let take=rd::redis_pool_take(saved.queue) in let borrowed=match take.value {None=>c,Some(v)=>v} in
+    let denied=rd::redis_get(borrowed,"locked",t) in
     let b=expect("server error keeps the connection",!denied.ok && denied.error.code==1 && str_starts(denied.error.message,"NOAUTH") && rd::redis_ok(denied.connection)) in
     let auth=rd::redis_auth(denied.connection,"app","secret",t) in let b2=expect("auth",auth.ok) in
     let binary=arr(i in 0..300) u8(bit_and(i*7,255)) in
@@ -53,7 +63,11 @@ effect fn main(port:i64) -> unit
       rd::redis_kind(rd::redis_item(typed.value,3))==10 && rd::redis_count(rd::redis_item(typed.value,3))==2 && rd::redis_kind(rd::redis_item(typed.value,4))==12 &&
       str_equal(rd::redis_text(rd::redis_item(typed.value,5)),"txt:note")) in
     ; A subscription: the confirmation, then two messages the server pushes.
-    let sub=rd::redis_subscribe(typed.connection,"news",t) in let first=rd::redis_receive(sub.connection,t) in let second=rd::redis_receive(first.connection,t) in
+    let sentinel=rd::redis_sentinel_lookup(typed.connection,"cache",t) in
+    let address=rd::redis_sentinel_address(sentinel.value) in
+    check sentinel.ok && address.ok && address.port==6380 && str_equal(address.host,"127.0.0.1") in
+    let sub=rd::redis_subscribe(sentinel.connection,"news",t) in let first=rd::redis_receive(sub.connection,t) in let second=rd::redis_receive(first.connection,t) in
+    check !rd::redis_pool_put(pool,second.connection).accepted in
     let o=expect("subscription",sub.ok && str_equal(rd::redis_text(rd::redis_item(sub.value,0)),"subscribe") && first.ok && rd::redis_kind(first.value)==11 &&
       str_equal(rd::redis_text(rd::redis_item(first.value,2)),"one") && second.ok && str_equal(rd::redis_text(rd::redis_item(second.value,2)),"two")) in
     ; What is not RESP ends the connection; nothing is sent on it afterwards.

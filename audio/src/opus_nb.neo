@@ -1,0 +1,96 @@
+import "std:strings"
+
+; RFC 6716 section 4.2. One SILK narrowband mono frame per packet.
+; Fixed 10 ms / 8 kHz, independent gains 37, unvoiced high offset,
+; first NB LSF codebook vector, zero residuals and no LBRR. All five
+; shells encode the excitation through seven LSBs. This trades bandwidth
+; for a small, bounded speech profile. Only this profile is decoded.
+sealed type OpusNB = {history:Arr i64 _}
+type OpusNBFrame = {ok:bool,state:OpusNB,bytes:Arr u8 _,error:Error}
+fn opus_nb_new()->OpusNB = OpusNB {history=arr(i in 0..10) 0}
+private fn on_get(borrow a:Arr i64 _,i:i64)->i64 = if i>=0 && i<len(a) then a[i] else 0
+private fn on_byte(borrow b:Arr u8 n,i:i64)->i64 = if i>=0 && i<n then i64(b[i]) else 0
+private fn on_abs(v:i64)->i64 = if v<0 then 0-v else v
+private type OnRange = {low:i64,span:i64,digits:Arr i64 _}
+; Frequencies use a total of 256. Delay carry propagation until the end.
+private fn on_symbol(move r:OnRange,lo:i64,hi:i64)->OnRange
+  = let unit_size=r.span/256 in let delta=if lo==0 then 0 else r.span-unit_size*(256-lo) in
+    let low=r.low+delta in let span=r.span-delta-unit_size*(256-hi) in
+    if span>8388608 then r with {low=low,span=span} else
+      OnRange {low=(low%8388608)*256,span=span*256,digits=push(r.digits,low/8388608)}
+private fn on_header()->OnRange
+  = let start=OnRange {low=0,span=2147483648,digits=arr(i in 0..0) 0} in
+    ; VAD, LBRR, frame type, absolute gain MSB/LSB and zero gain delta.
+    let r=on_symbol(on_symbol(on_symbol(start,128,256),0,128),24,98) in
+    let r=on_symbol(on_symbol(on_symbol(r,124,186),160,192),53,185) in
+    let r=loop(i=0,r=on_symbol(r,0,44)) while i<10 next(i+1,on_symbol(r,18,242)) yield r in
+    ; Seed 0, rate level 8. Escape seven times and finish with zero pulses.
+    let r=on_symbol(on_symbol(r,0,64),242,256) in
+    loop(i=0,r=r) while i<5 next(i+1,
+      let block=loop(j=0,b=on_symbol(r,241,256)) while j<6 next(j+1,on_symbol(b,254,256)) yield b in
+      on_symbol(block,0,1)) yield r
+private fn on_payload(borrow pulses:Arr i64 _,move header:OnRange)->Arr u8 _
+  = let r=loop(i=0,r=header) while i<560 next(i+1,
+      if bit_and(shift_right(on_abs(on_get(pulses,i/7)),6-i%7),1)==0 then on_symbol(r,0,136) else on_symbol(r,136,256)) yield r in
+    let r=loop(i=0,r=r) while i<80 next(i+1,let q=on_get(pulses,i) in
+      if q==0 then r else if q<0 then on_symbol(r,0,48) else on_symbol(r,48,256)) yield r in
+    ; Smallest whole-byte code point in the final interval, padded with zero bits.
+    let digits=push(r.digits,(r.low+8388607)/8388608) in let n=len(digits) in
+    loop(i=n-1,carry=0,out=arr(j in 0..n+1) u8(0)) while i>=0 next(i-1,
+      (on_get(digits,i)+carry)/256,check i>=0 && i<n && i+1<len(out) in set(out,i+1,u8(on_get(digits,i)+carry))) yield out
+private type OnRead = {value:i64,span:i64,at:i64,bit:i64}
+private fn on_bit(borrow wire:Arr u8 _,s:OnRead,first:i64)->OnRead
+  = let upper=(s.span/256)*(256-first) in let lower=s.span-upper in let one=s.value>=lower in
+    let value=if one then s.value-lower else s.value in let span=if one then upper else lower in let bit=if one then 1 else 0 in
+    if span>8388608 then OnRead {value=value,span=span,at=s.at,bit=bit} else
+    OnRead {value=value*256+(on_byte(wire,s.at+3)%2)*128+on_byte(wire,s.at+4)/2,span=span*256,at=s.at+1,bit=bit}
+private type OnPulses = {read:OnRead,values:Arr i64 _}
+private fn on_magnitude(borrow wire:Arr u8 _,move s:OnPulses)->OnPulses
+  = loop(i=1,r=on_bit(wire,s.read,136),q=0) while i<7 next(i+1,on_bit(wire,r,136),2*q+r.bit)
+      yield OnPulses {read=r,values=push(s.values,2*q+r.bit)}
+private fn on_sign(borrow wire:Arr u8 _,move s:OnPulses,i:i64)->OnPulses
+  = let q=on_get(s.values,i) in if q==0 then s else let r=on_bit(wire,s.read,48) in
+    check i>=0 && i<len(s.values) in OnPulses {read=r,values=if r.bit==1 then s.values else set(s.values,i,0-q)}
+private fn on_read(borrow wire:Arr u8 _,borrow header:OnRange)->Arr i64 _
+  = let at=1+len(header.digits) in
+    let value=loop(i=0,v=0) while i<4 next(i+1,v*256+on_byte(wire,at+i)) yield v/2-header.low in
+    let start=OnRead {value=value,span=header.span,at=at,bit=0} in
+    if value<0 || value>=header.span then arr(i in 0..0) 0 else
+    let raw=loop(i=0,s=OnPulses {read=start,values=arr(j in 0..0) 0}) while i<80 next(i+1,on_magnitude(wire,s)) yield s in
+    loop(i=0,s=raw) while i<80 next(i+1,on_sign(wire,s,i)) yield s.values
+; Fixed Q12 predictor for LSF vector zero. The internal samples are Q14,
+; scaled by a gain of 428. Feedback uses the unclipped reconstruction.
+private fn on_predict(borrow history:Arr i64 n)->i64
+  = let pred=loop(i=0,total=5) while i<10 next(i+1,
+      let weight=if i==0 then 2681 else if i==1 then 30 else if i==2 then 471 else if i==3 then -120 else if i==4 then 288 else
+        if i==5 then -82 else if i==6 then 268 else if i==7 then -184 else if i==8 then 234 else -164 in
+      let p=weight*on_get(history,n-1-i) in total+(if p<0 then (p-65535)/65536 else p/65536)) yield total in pred*16
+private fn on_sample(borrow pcm:Arr u8 _,i:i64)->i64
+  = let x=on_byte(pcm,2*i)+256*on_byte(pcm,2*i+1) in if x>=32768 then x-65536 else x
+private fn on_quant(error:i64,flip:i64)->i64
+  = let x=error*flip-3840 in let level=(on_abs(x)+8192+1280)/16384 in
+    let q=if level>127 then 127 else level in if x<0 then 0-q else q
+private type OnVoice = {history:Arr i64 _,pulses:Arr i64 _,seed:i64}
+private fn on_voice(move v:OnVoice,borrow pcm:Arr u8 _,borrow pulses:Arr i64 _,i:i64)->OnVoice
+  = let seed=bit_and(196314165*v.seed+907633515,4294967295) in let flip=if seed>=2147483648 then -1 else 1 in
+    let pred=on_predict(v.history) in
+    let q=if len(pcm)>0 then on_quant(on_sample(pcm,i)*16384/428-pred,flip) else on_get(pulses,i) in
+    let y=pred+flip*(q*16384+3840+(if q==0 then 0 else if q<0 then 1280 else -1280)) in
+    OnVoice {history=push(v.history,y),pulses=push(v.pulses,q),seed=bit_and(seed+q,4294967295)}
+private fn on_silk(state:OpusNB,borrow pcm:Arr u8 _,borrow q:Arr i64 _)->OnVoice
+  = loop(i=0,v=OnVoice {history=state.history,pulses=arr(j in 0..0) 0,seed=0}) while i<80 next(i+1,on_voice(v,pcm,q,i)) yield v
+private fn on_done(v:OnVoice,bytes:Arr u8 _)->OpusNBFrame
+  = OpusNBFrame {ok=true,state=OpusNB {history=arr(i in 0..10) on_get(v.history,80+i)},bytes=bytes,error=no_error()}
+private fn on_invalid(state:OpusNB)->OpusNBFrame
+  = OpusNBFrame {ok=false,state=state,bytes="",error=Error {code=22,message="invalid or unsupported Opus narrowband frame",position=0}}
+fn opus_nb_encode(state:OpusNB,pcm:Arr u8 n)->OpusNBFrame
+  = if n!=160 then on_invalid(state) else let v=on_silk(state,pcm,arr(i in 0..0) 0) in on_done(v,on_payload(v.pulses,on_header()))
+fn opus_nb_decode(state:OpusNB,wire:Arr u8 n)->OpusNBFrame
+  = if n<40 || n>160 || str_byte(wire,0)!=0 then on_invalid(state) else
+    let header=on_header() in let q=on_read(wire,header) in
+    if len(q)!=80 || !str_equal(wire,on_payload(q,header)) then on_invalid(state) else
+    let v=on_silk(state,"",q) in
+    ; Eight-kilohertz SILK synthesis has five samples of output delay.
+    let samples=arr(i in 0..80) let t=on_get(v.history,i+5)*428+8192 in
+      let x=if t<0 then (t-16383)/16384 else t/16384 in if x< -32768 then -32768 else if x>32767 then 32767 else x in
+    on_done(v,arr(i in 0..160) u8(bit_and(shift_right(on_get(samples,i/2),8*(i%2)),255)))

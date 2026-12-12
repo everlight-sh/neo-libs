@@ -72,3 +72,57 @@ effect(fs,net,time,process) fn oauth_exchange(http:OAuthHTTP,provider:OAuthProvi
 ; Email addresses are not verified identities without provider-specific checks.
 fn oauth_subject_claim(provider:OAuthProvider,claim:Arr u8 n)->OAuthProvider
   = provider with {ok=provider.ok && n>0 && n<=64 && http_token(claim) && (len(provider.issuer)==0 || str_equal(claim,"sub")),claim=claim}
+
+; Discovery is intentionally restricted to a caller-configured HTTPS issuer
+; and same-origin endpoints. The transport must verify TLS and refuse redirects.
+private fn oauth_invalid() -> OAuthProvider = oauth_provider("","","","","","")
+private fn oauth_field(doc:Json,name:Arr u8 _) -> Arr u8 _
+  = let value=json_text(json_get(doc,name).value) in if value.ok then value.value else ""
+private fn oauth_issuer_valid(issuer:Arr u8 n) -> bool
+  = let base=url_parse_http(issuer) in n>0 && n<=2048 && base.ok && base.secure &&
+    !str_find(issuer,"?").present && !str_find(issuer,"#").present && !str_find(issuer,"\\").present
+fn oauth_metadata(issuer:Arr u8 _,client:Arr u8 _,redirect:Arr u8 _,scope:Arr u8 _,body:Arr u8 n) -> OAuthProvider
+  = if !oauth_issuer_valid(issuer) || n>65536 then oauth_invalid() else
+    let doc=json_parse(body) in if !doc.ok || doc.value.kind!=6 || doc.value.count>128 ||
+      !json_object_unique(doc.value) || !str_equal(oauth_field(doc.value,"issuer"),issuer) then oauth_invalid() else
+    let auth=oauth_field(doc.value,"authorization_endpoint") in let token=oauth_field(doc.value,"token_endpoint") in
+    let info=oauth_field(doc.value,"userinfo_endpoint") in let keys=oauth_field(doc.value,"jwks_uri") in
+    let endpoints=concat(auth,token,info,keys) in
+    let p=oauth_oidc(oauth_provider(auth,token,info,client,redirect,scope),issuer,keys) in
+    let origin=url_parse_http(issuer).origin in
+    if !p.ok || str_find(endpoints,"#").present || str_find(endpoints,"\\").present ||
+      !str_equal(p.authorize.origin,origin) || !str_equal(p.token.origin,origin) ||
+      !str_equal(p.userinfo.origin,origin) || !str_equal(p.jwks.origin,origin) then oauth_invalid() else p
+effect(fs,net,time,process) fn oauth_discover(http:OAuthHTTP,issuer:Arr u8 n,client:Arr u8 _,redirect:Arr u8 _,scope:Arr u8 _) -> OAuthProvider
+  = if !oauth_issuer_valid(issuer) then oauth_invalid() else
+    let path=concat(issuer,if str_byte(issuer,n-1)==47 then "" else "/",".well-known/openid-configuration") in
+    let request=http.request in let response=request(url_parse_http(path),"GET",arr(i in 0..1) HttpHeader {name="Accept",value="application/json"},"") in
+    if !response.ok || response.status!=200 then oauth_invalid() else oauth_metadata(issuer,client,redirect,scope,response.body)
+
+sealed type OAuthTokens = {ok:bool,access:Arr u8 _,refresh:Arr u8 _,expires_in:i64,error:Error}
+private fn oauth_failed_tokens() -> OAuthTokens
+  = OAuthTokens {ok=false,access="",refresh="",expires_in=0,error=Error {code=13,message="OAuth token request failed",position=0}}
+private fn oauth_token_valid(token:Arr u8 n) -> bool
+  = n>0 && n<=8192 && loop(i=0,ok=true) while ok && i<n next(i+1,str_byte(token,i)>=33 && str_byte(token,i)<=126) yield ok
+private fn oauth_tokens(response:HttpResult,previous:Arr u8 _) -> OAuthTokens
+  = if !response.ok || response.status!=200 || len(response.body)>65536 then oauth_failed_tokens() else
+    let parsed=json_parse(response.body) in let doc=parsed.value in
+    if !parsed.ok || doc.kind!=6 || doc.count>32 || !json_object_unique(doc) then oauth_failed_tokens() else
+    let access=oauth_field(doc,"access_token") in let kind=http_lower(oauth_field(doc,"token_type")) in
+    let rotated=json_get(doc,"refresh_token") in let refresh=if rotated.present then oauth_field(doc,"refresh_token") else previous in
+    let expiry=json_get(doc,"expires_in") in let seconds=json_int(expiry.value) in
+    if !str_equal(kind,"bearer") || !oauth_token_valid(access) || rotated.present && !oauth_token_valid(refresh) ||
+       expiry.present && (!seconds.ok || seconds.value<0) then oauth_failed_tokens() else
+    OAuthTokens {ok=true,access=access,refresh=refresh,expires_in=if expiry.present then seconds.value else -1,error=no_error()}
+private effect(fs,net,time,process) fn oauth_post(http:OAuthHTTP,provider:OAuthProvider,body:Arr u8 _,previous:Arr u8 _) -> OAuthTokens
+  = let request=http.request in oauth_tokens(request(provider.token,"POST",arr(i in 0..2) if i==0 then
+    HttpHeader {name="Content-Type",value="application/x-www-form-urlencoded"} else HttpHeader {name="Accept",value="application/json"},body),previous)
+; Token acquisition alone does not establish a verified identity. Use
+; oauth_exchange for sign-in and discard a replaced refresh token atomically.
+effect(fs,net,time,process) fn oauth_request_tokens(http:OAuthHTTP,provider:OAuthProvider,callback:OAuthCallback,secret:Arr u8 n) -> OAuthTokens
+  = if !provider.ok || !callback.ok || n>8192 then oauth_failed_tokens() else
+    oauth_post(http,provider,oauth_token_body(provider,callback,secret),"")
+effect(fs,net,time,process) fn oauth_refresh(http:OAuthHTTP,provider:OAuthProvider,refresh:Arr u8 _,secret:Arr u8 n) -> OAuthTokens
+  = if !provider.ok || !oauth_token_valid(refresh) || n>8192 then oauth_failed_tokens() else
+    oauth_post(http,provider,concat("grant_type=refresh_token&refresh_token=",url_encode(refresh,true),"&client_id=",url_encode(provider.client,true),
+      if n>0 then concat("&client_secret=",url_encode(secret,true)) else ""),refresh)

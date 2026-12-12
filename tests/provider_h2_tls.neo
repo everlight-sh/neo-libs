@@ -1,0 +1,35 @@
+; Two concurrent provider requests over one verified TLS connection.
+import "pkg:providers" as p
+import "std:arena"
+import "std:https_client"
+import "std:http2"
+import "std:fs"
+import "std:vec"
+import "std:io"
+private type Turn = {state:p::ProviderH2,text:Arr u8 _}
+private type Pair = {conn:Http2,left:Turn,right:Turn}
+private fn route(move turn:Turn,borrow event:Http2Event) -> Turn
+  = let state=p::provider_h2_feed(turn.state,event) in check state.ok in
+    let text=loop(i=0,out=turn.text) while i<vec_len(state.events)
+      next(i+1,match vec_get(state.events,i) {None=>out,Some(e)=>if str_equal(e.kind,"text") then concat(out,e.text) else out}) yield out in
+    Turn {state=state,text=text}
+private effect(net,time,process) fn pump(io:HttpIO<TLSHTTPCapture>,move both:Pair,deadline:i64) -> Pair
+  = let event=http2_next(io,both.conn,deadline) in
+    Pair {conn=event.conn,left=route(both.left,event),right=route(both.right,event)}
+private effect(fs,net,time,process) fn exchange(port:i64,root:Arr u8 _) -> Arr u8 _
+  = using arena=new_arena(4) in let timer=deadline_after(6000) in
+    let certificate=fs_read(root) in check certificate.ok in let roots=arr(i in 0..1) x509_parse(certificate.value) in
+    using sock=tcp_connect("127.0.0.1",port,timer.value) in let ok=socket_status(sock) in check ok.ok in
+    let socket=adopt(sock,arena) in using tls=tls_connect_h2(borrow_ref(socket),"localhost",roots,timer.value,tls_no_ticket()) in
+    let status=tls_status(tls) in check status.ok in let protocol=tls_alpn(tls) in
+    if !str_equal(protocol,"h2") then "no h2" else
+    let session=adopt(tls,arena) in let io=http_tls_transport(socket,session) in
+    let first=p::provider_h2_start(http2_connection(),3,"localhost","/v1/chat/completions","{}",p::chat_headers("key")) in
+    let next_call=p::provider_h2_start(first.conn,3,"localhost","/v1/chat/completions","{}",p::chat_headers("key")) in
+    check first.state.ok && next_call.state.ok in
+    let pair=Pair {conn=next_call.conn,left=Turn {state=first.state,text=""},right=Turn {state=next_call.state,text=""}} in
+    loop(current=pair) while !current.left.state.done || !current.right.state.done
+      next(pump(io,current,timer.value)) yield concat(current.left.text,"/",current.right.text)
+effect(fs,net,env,time,process) fn main() -> unit
+  = let port=int_parse(cli_arg(1).value) in check port.ok in
+    let body=exchange(port.value,cli_arg(2).value) in let sent=print_out(body) in check sent.ok in noop()

@@ -146,14 +146,14 @@ fn dom_quirks(t:html::HtmlToken) -> bool
 ; `open` holds the stack of open elements up to `depth`; `active` the active
 ; formatting elements (-1 is a marker). `raw` asks the tokenizer to switch to
 ; raw text after the current token; `context` is the fragment context element.
-type HtmlBuilder = { dom:Dom,open:Arr i64 _,depth:i64,active:Arr i64 _,mode:i64,original:i64,templates:Arr i64 _,head:i64,form:i64,
+type HtmlBuilder = { mirrors:Arr i64 _,dom:Dom,open:Arr i64 _,depth:i64,active:Arr i64 _,mode:i64,original:i64,templates:Arr i64 _,head:i64,form:i64,
   frameset_ok:bool,foster:bool,scripting:bool,skip_newline:bool,pending:Arr u8 _,raw:Arr u8 _,context:i64,done:bool }
 type DomAgency = { b:HtmlBuilder,status:i64 }
 type DomInner = { b:HtmlBuilder,at:i64,last:i64,bookmark:i64,count:i64,done:bool }
 type HtmlParse = { scan:html::HtmlScan,b:HtmlBuilder,seen:i64 }
 
 fn b_new(scripting:bool) -> HtmlBuilder
-  = HtmlBuilder { dom=dom_new(),open=dom_ints(),depth=0,active=dom_ints(),mode=0,original=0,templates=dom_ints(),head=-1,form=-1,
+  = HtmlBuilder { mirrors=dom_ints(),dom=dom_new(),open=dom_ints(),depth=0,active=dom_ints(),mode=0,original=0,templates=dom_ints(),head=-1,form=-1,
       frameset_ok=true,foster=false,scripting=scripting,skip_newline=false,pending="",raw="",context=-1,done=false }
 fn b_node(b:HtmlBuilder,id:i64) -> DomData = dom_node(b.dom,id)
 fn b_at(b:HtmlBuilder,i:i64) -> i64 = if i>=0 && i<b.depth then dom_get(b.open,i) else -1
@@ -216,6 +216,7 @@ fn b_place(b:HtmlBuilder,target:i64) -> DomPlace
     if dom_is(b_node(b,place.parent),0,"template") then DomPlace { parent=dom_get(b.dom.content,place.parent),before=-1 } else place
 fn b_insert(move b:HtmlBuilder,name:Arr u8 n,ns:i64,attributes:Arr html::HtmlAttribute m) -> HtmlBuilder
   = let place=b_place(b,-1) in let id=dom_count(b.dom) in
+    let b=if n==15 && ns==0 && str_equal(name,"selectedcontent") then b with { mirrors=push(b.mirrors,id) } else b in
     b_push(b with { dom=dom_insert(dom_element(b.dom,name,ns,attributes),place.parent,id,place.before) },id)
 fn b_insert_token(move b:HtmlBuilder,t:html::HtmlToken) -> HtmlBuilder = b_insert(b,t.name,0,t.attributes)
 fn b_insert_void(move b:HtmlBuilder,t:html::HtmlToken) -> HtmlBuilder = b_pop(b_insert_token(b,t))
@@ -736,7 +737,9 @@ fn dom_parse_step(move p:HtmlParse,text:Arr u8 n) -> HtmlParse
     let drained=scan with { tokens=vec_pop(scan.tokens) } in
     HtmlParse { scan=if len(raw)>0 then drained with { raw=raw } else drained,b=b with { raw="" },seen=seen }
 fn dom_run(text:Arr u8 n,move scan:html::HtmlScan,move b:HtmlBuilder) -> Dom
-  = let done=loop(p=HtmlParse { scan=scan,b=b,seen=0 }) while !p.b.done next(dom_parse_step(p,text)) yield p in done.b.dom
+  = let done=loop(p=HtmlParse { scan=scan,b=b,seen=0 }) while !p.b.done next(dom_parse_step(p,text)) yield p in
+    let targets=done.b.mirrors in
+    loop(i=0,tree=done.b.dom) while i<len(targets) next(i+1,dom_mirror(tree,dom_get(targets,i))) yield tree
 ; Parses a whole document. Node 0 is the document; its children are the tree.
 fn dom_parse(input:Arr u8 n) -> Dom = dom_parse_with(input,false)
 fn dom_parse_with(input:Arr u8 n,scripting:bool) -> Dom
@@ -805,6 +808,41 @@ fn dom_set_text_content(move dom:Dom,node:i64,text:Arr u8 n) -> Dom
     let id=dom_count(emptied) in
     dom_insert(dom_add(emptied,DomData { kind=3,ns=0,name="",text=str_slice(text,0,n),attributes=html::html_no_attributes() }),node,id,-1)
 
+; Parser-time projection for a single select whose first element is a
+; button. Only clone the selected option's children, never move its nodes.
+private fn dom_selected_option(d:Dom,select:i64) -> i64
+  = let list=dom_attributes(d,select) in
+    if dom_attr_has(list,"multiple") then -1 else
+    let size=dom_attribute(d,select,"size") in
+    let first= !size.present || str_equal(size.value,"1") in
+    loop(i=dom_first_child(d,select),pick= -1) while i>=0 next(
+      if dom_is(dom_node(d,i),0,"optgroup") then dom_following(d,select,i) else dom_skip(d,select,i),
+      let item=dom_node(d,i) in if !dom_is(item,0,"option") then pick else
+      if dom_attr_has(item.attributes,"selected") then i else
+      let parent=dom_node(d,dom_parent(d,i)) in
+      if first && pick<0 && !dom_attr_has(item.attributes,"disabled") &&
+         !(dom_is(parent,0,"optgroup") && dom_attr_has(parent.attributes,"disabled")) then i else pick) yield pick
+
+; Walk the source and destination together, without recursion on document depth.
+private fn dom_copy_option(move tree:Dom,source:i64,target:i64) -> Dom
+  = loop(d=dom_set_text_content(tree,target,""),i=dom_first_child(tree,source),parent=target) while i>=0 next(
+      let id=dom_count(d) in let node=dom_node(d,i) in
+      let copy=if node.kind==1 then dom_element(d,node.name,node.ns,node.attributes) else dom_add(d,node) in
+      dom_insert(copy,parent,id,-1),
+      dom_following(d,source,i),
+      if dom_first_child(d,i)>=0 then dom_count(d) else
+        loop(j=i,p=parent) while j!=source && j>=0 && dom_next_sibling(d,j)<0
+          next(dom_parent(d,j),dom_parent(d,p)) yield p) yield d
+
+private fn dom_mirror(move d:Dom,target:i64) -> Dom
+  = let button=dom_parent(d,target) in let select=dom_parent(d,button) in
+    if !dom_is(dom_node(d,button),0,"button") || !dom_is(dom_node(d,select),0,"select") then d else
+    let first=loop(i=dom_first_child(d,select)) while i>=0 && dom_kind(d,i)!=1 next(dom_next_sibling(d,i)) yield i in
+    let prior=loop(i=dom_previous_sibling(d,target)) while i>=0 && !dom_is(dom_node(d,i),0,"selectedcontent")
+      next(dom_previous_sibling(d,i)) yield i in
+    if first!=button || prior>=0 then d else
+    let option=dom_selected_option(d,select) in if option<0 then d else dom_copy_option(d,option,target)
+
 ; ---- html5lib test format -------------------------------------------------------
 
 fn dom_indent(depth:i64) -> Arr u8 _ = let count=if depth<0 then 0 else 2*depth in check count>=0 in arr(i in 0..count) u8(32)
@@ -870,7 +908,7 @@ type CssSimple = { kind:i64,name:Arr u8 _,value:Arr u8 _,op:i64,flag:i64,a:i64,b
 type CssCompound = { simples:i64,left:i64,combinator:i64 }
 type CssComplex = { last:i64,link:i64 }
 type Css = { ok:bool,error:Arr u8 _,simples:Vec<CssSimple>,compounds:Vec<CssCompound>,complexes:Vec<CssComplex>,root:i64 }
-type CssParse = { css:Css,at:i64,value:i64,more:bool }
+type CssParse = { inside_has:bool,css:Css,at:i64,value:i64,more:bool }
 type CssWord = { value:Arr u8 _,end:i64 }
 
 fn css_fail(move p:CssParse,message:Arr u8 n) -> CssParse
@@ -951,6 +989,11 @@ fn css_pseudo(move p:CssParse,text:Arr u8 n,head:i64) -> CssParse
     if str_byte(text,word.end)!=40 then
       (if dom_listed(" root empty scope link any-link checked disabled enabled required optional read-only read-write placeholder-shown defined first-child last-child only-child first-of-type last-of-type only-of-type hover active focus focus-visible focus-within visited target target-within ",name)
         then css_add_simple(p with { at=word.end },css_simple(5,name,""),head) else css_fail(p,concat("unsupported pseudo-class :",name)))
+    else if str_equal(name,"has") then
+      (if p.inside_has then css_fail(p,"nested :has is not allowed") else
+       let inner=css_relative_list(p with { at=word.end+1,inside_has=true },text) in let close=css_skip(text,inner.at) in
+       if !inner.css.ok then inner else if str_byte(text,close)!=41 then css_fail(inner with { at=close },"expected )") else
+       let list=inner.value in css_add_simple(inner with { at=close+1,inside_has=false },css_simple(9,name,"") with { list=list },head))
     else if dom_listed(" not is where matches ",name) then
       let inner=css_list(p with { at=word.end+1 },text) in let close=css_skip(text,inner.at) in
       if !inner.css.ok then inner else if str_byte(text,close)!=41 then css_fail(inner with { at=close },"expected )") else
@@ -994,8 +1037,18 @@ fn css_complex(move p:CssParse,text:Arr u8 n) -> CssParse
   = let first=css_compound(p with { at=css_skip(text,p.at) },text,-1,0) in
     loop(q=first) while q.css.ok && css_complex_more(text,q.at) next(css_complex_step(q,text)) yield q
 ; A comma-separated list; value is its first complex selector.
-fn css_list_step(move p:CssParse,text:Arr u8 n) -> CssParse
-  = let head=p.value in let complex=css_complex(p,text) in
+; Each relative selector starts at an implicit :scope. The ordinary
+; combinator matcher anchors every path to that exact element.
+fn css_relative(move p:CssParse,text:Arr u8 n) -> CssParse
+  = let added=css_add_simple(p,css_simple(5,"scope",""),-1) in
+    let id=vec_len(added.css.compounds) in let anchor=CssCompound { simples=added.value,left=-1,combinator=0 } in
+    let seed=added with { css=added.css with { compounds=vec_push(added.css.compounds,anchor) },value=id } in
+    loop(q=css_complex_step(seed,text)) while q.css.ok && css_complex_more(text,q.at) next(css_complex_step(q,text)) yield q
+fn css_relative_list(move p:CssParse,text:Arr u8 n) -> CssParse
+  = loop(q=css_list_entry(p with { value=-1 },text,true)) while q.css.ok && q.more next(css_list_entry(q,text,true)) yield q
+fn css_list_step(move p:CssParse,text:Arr u8 n) -> CssParse = css_list_entry(p,text,false)
+fn css_list_entry(move p:CssParse,text:Arr u8 n,relative:bool) -> CssParse
+  = let head=p.value in let complex=if relative then css_relative(p,text) else css_complex(p,text) in
     if !complex.css.ok then complex else
     let id=vec_len(complex.css.complexes) in let last=complex.value in
     let added=complex with { css=complex.css with { complexes=vec_push(complex.css.complexes,CssComplex { last=last,link=head }) },value=id } in
@@ -1005,7 +1058,7 @@ fn css_list(move p:CssParse,text:Arr u8 n) -> CssParse
 ; Compiles a selector list. Check `ok`; `error` explains a failure.
 fn css_parse(text:Arr u8 n) -> Css
   = let empty=Css { ok=true,error="",simples=vec_empty::<CssSimple>(),compounds=vec_empty::<CssCompound>(),complexes=vec_empty::<CssComplex>(),root=-1 } in
-    let parsed=css_list(CssParse { css=empty,at=0,value=-1,more=false },text) in
+    let parsed=css_list(CssParse { inside_has=false,css=empty,at=0,value=-1,more=false },text) in
     let end=css_skip(text,parsed.at) in
     let checked=if parsed.css.ok && end<n then css_fail(parsed with { at=end },"unexpected character") else parsed in
     let root=checked.value in checked.css with { root=root }
@@ -1100,6 +1153,11 @@ fn css_simple_match(dom:Dom,css:Css,s:CssSimple,node:i64,scope:i64) -> bool
       (s.list<0 || css_match_list(dom,css,s.list,node,scope)) && css_nth_match(s.a,s.b,css_position(dom,css,node,from_end,typed,s.list,scope))
     else if s.kind==7 then !css_match_list(dom,css,s.list,node,scope)
     else if s.kind==8 then css_match_list(dom,css,s.list,node,scope)
+    else if s.kind==9 then
+      ; The final subject can only be in this subtree or a later sibling subtree.
+      let parent=dom_get(dom.parent,node) in let limit=if parent<0 then node else parent in
+      loop(i=dom_following(dom,limit,node),found=false) while i>=0 && !found
+        next(dom_following(dom,limit,i),dom_kind(dom,i)==1 && css_match_list(dom,css,s.list,i,node)) yield found
     else false
 fn css_compound_match(dom:Dom,css:Css,c:CssCompound,node:i64,scope:i64) -> bool
   = dom_kind(dom,node)==1 && loop(i=c.simples,ok=true) while ok && i>=0

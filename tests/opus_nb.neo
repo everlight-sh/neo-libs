@@ -1,0 +1,14 @@
+import "pkg:audio" as a
+import "std:io"
+private type Stream = {codec:a::OpusNB,at:i64,out:Arr u8 _,ok:bool}
+private fn advance(move s:Stream,borrow data:Arr u8 n,decode:bool)->Stream
+  = let size=if decode then str_byte(data,s.at) else 160 in let at=if decode then s.at+1 else s.at in
+    let part=str_slice(data,at,at+size) in
+    let got=if decode then a::opus_nb_decode(s.codec,part) else a::opus_nb_encode(s.codec,part) in
+    let payload=if decode then got.bytes else concat(arr(i in 0..1) u8(len(got.bytes)),got.bytes) in
+    Stream {codec=got.state,at=at+size,out=concat(s.out,payload),ok=got.ok}
+effect(fs,env) fn main()->unit
+  = let data=file_read(0,1048576) in check data.ok in let decode=str_equal(cli_arg(1).value,"decode") in
+    let stream=loop(s=Stream {codec=a::opus_nb_new(),at=0,out="",ok=true}) while s.ok && s.at<len(data.value)
+      next(advance(s,data.value,decode)) yield s in
+    let out=print_out(if stream.ok then stream.out else "unsupported") in noop()

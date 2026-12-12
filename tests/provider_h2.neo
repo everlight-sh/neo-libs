@@ -1,0 +1,20 @@
+import "pkg:providers" as p
+import "std:https_client"
+import "std:http2"
+import "std:arena"
+import "std:vec"
+import "std:io"
+type Progress = { conn:Http2,state:p::ProviderH2,seen:Arr u8 _ }
+private fn collect(events:Vec<p::ProviderEvent>) -> Arr u8 _
+  = loop(j=0,out="") while j<vec_len(events) next(j+1,match vec_get(events,j) { None => out,Some(item) => concat(out,item.kind,"=",item.text," ") }) yield out
+private effect(net,process,time) fn advance(io:HttpIO<SocketHTTPCapture>,move r:Progress,deadline:i64) -> Progress
+  = let ev=http2_next(io,r.conn,deadline) in let state=p::provider_h2_feed(r.state,ev) in
+    let seen=concat(r.seen,collect(state.events)) in Progress { conn=ev.conn,state=state,seen=seen }
+effect(fs,net,time,process) fn main(port:i64,which:i64,count:i64) -> Arr u8 _
+  = using arena=new_arena(4) in let timer=deadline_after(5000) in using sock=tcp_connect("127.0.0.1",port,timer.value) in
+    let ok=socket_status(sock) in check ok.ok in let socket=adopt(sock,arena) in let io=http_socket_transport(socket) in
+    let result=loop(i=0,r=Progress { conn=http2_connection(),state=p::provider_h2_start(http2_connection(),0,"","","",p::chat_headers("key")).state,seen="" }) while i<count
+      next(i+1,let start=p::provider_h2_start(r.conn,which,"localhost","/v1/test","{}",p::chat_headers("key")) in
+        loop(cur=Progress { conn=start.conn,state=start.state,seen=r.seen }) while !cur.state.done next(advance(io,cur,timer.value))
+          yield cur with { seen=concat(cur.seen,if cur.state.ok then "ok" else concat("error ",int_text(cur.state.error.code)," ",cur.state.error.message),"\n") })
+      yield r in result.seen

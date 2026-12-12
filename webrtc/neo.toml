@@ -1,0 +1,7 @@
+[package]
+name="neo-webrtc"
+version="0.1.0"
+entry="src/lib.neo"
+[dependencies]
+ice={path="../ice",version="0.1.0"}
+srtp={path="../srtp",version="0.1.0"}

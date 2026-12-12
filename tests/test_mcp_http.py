@@ -25,6 +25,15 @@ class Server:
                 self.wfile.write(hex(len(data))[2:].encode()+b'\r\n'+data+b'\r\n');self.wfile.flush()
             def stream(self):
                 self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Transfer-Encoding','chunked');self.end_headers()
+            def do_GET(self):
+                assert self.headers.get("Last-Event-ID")=="evt-1"
+                assert self.headers.get("Mcp-Session-Id") in owner.sessions
+                assert self.headers.get("Accept")=="text/event-stream"
+                if owner.token:assert self.headers.get("Authorization")=="Bearer "+owner.token
+                owner.log.append("resume")
+                self.stream()
+                self.event(dict(jsonrpc="2.0",id=owner.resume_id,result={"tools":[{"name":"add","inputSchema":{"type":"object"}}]}))
+                self.wfile.write(b'0\r\n\r\n')
             def do_DELETE(self):
                 sid=self.headers.get('Mcp-Session-Id');owner.log.append('DELETE '+('known' if sid in owner.sessions else 'unknown'))
                 owner.sessions.discard(sid);self.reply(200)
@@ -56,6 +65,10 @@ class Server:
                 if method=='notifications/initialized':owner.log.append('initialized');return self.reply(202)
                 rid=message['id'];ok=lambda result:{'jsonrpc':'2.0','id':rid,'result':result}
                 if method=='ping':return self.json(ok({}))
+                if method=='tools/list' and owner.issued==1:
+                    owner.log.append('tools/list')
+                    owner.resume_id=rid
+                    return self.reply(200,b'id: evt-1\ndata: {"jsonrpc":"2.0","method":"notifications/message","params":{}}\n\n','text/event-stream')
                 if method=='tools/list':owner.log.append('tools/list');return self.json(ok({'tools':[{'name':'add','inputSchema':{'type':'object'}}]}))
                 assert method=='tools/call';name=message['params']['name'];owner.log.append('call '+name)
                 text=lambda t:{'content':[{'type':'text','text':t}],'isError':False}
@@ -89,7 +102,7 @@ EXPECTED=b'''early: error 22 status=0
 initialize: ok session=issued
 tools/list: ok {"tools":[{"name":"add","inputSchema":{"type":"object"}}]}
 add: ok {"content":[{"type":"text","text":"42"}],"isError":false}
-notifications with add: 1
+notifications with add: 2
 slow: ok {"content":[{"type":"text","text":"pong seen"}],"isError":false}
 notifications with slow: 1
 held stream: ok {"content":[{"type":"text","text":"early"}],"isError":false}
@@ -103,7 +116,7 @@ tools/list again: ok {"tools":[{"name":"add","inputSchema":{"type":"object"}}]}
 session after close: none connections=%d
 MCP HTTP OK
 '''
-LOG=['initialize','initialized','tools/list','call add','call slow','refused srv-2','call held','call missing','call batch','call expire','initialize','initialized','tools/list','DELETE known']
+LOG=['initialize','initialized','tools/list','resume','call add','call slow','refused srv-2','call held','call missing','call batch','call expire','initialize','initialized','tools/list','DELETE known']
 
 class MCPHttpTests(unittest.TestCase):
     @classmethod

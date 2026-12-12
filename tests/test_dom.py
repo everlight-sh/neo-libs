@@ -16,6 +16,9 @@ def cases(path):
     """Yields dicts of heading -> list of lines, one per test in a .dat file."""
     lines=path.read_bytes().decode('utf-8').split('\n');case=None;key=None  # keep literal CRs
     for i,line in enumerate(lines):
+        if line=='#description' and i>0 and lines[i-1]=='':
+            if case is not None:yield case
+            case=None;key=None;continue
         if line=='#data' and (case is None or (i>0 and lines[i-1]=='')):
             if case is not None:yield case
             case={'#data':[]};key='#data';continue
@@ -85,6 +88,15 @@ class DOMTests(unittest.TestCase):
     def test_foreign_content(self):
         self.assertEqual(self.dump('<svg viewbox="0 0 1 1"><foreignobject><p>x</svg>'),
             '| <html>\n|   <head>\n|   <body>\n|     <svg svg>\n|       viewBox="0 0 1 1"\n|       <svg foreignObject>\n|         <p>\n|           "x"\n')
+    def test_selected_content(self):
+        a='<select><button><selectedcontent></button>'
+        tree=self.dump(a+'<option>A<option selected>B<i>C</i>')
+        self.assertEqual(tree.count('"B"'),2)
+        self.assertEqual(tree.count('<i>'),2)
+        self.assertEqual(tree.count('"C"'),2)
+        self.assertEqual(tree.count('"A"'),1)
+        self.assertEqual(self.dump(a+'<option disabled>A<optgroup><option>B').count('"B"'),2)
+        self.assertEqual(self.dump(a.replace('select>', 'select multiple>')+'<option>A').count('"A"'),1)
     def test_fragment(self):self.assertEqual(self.dump('<td>a<td>b','tr'),'| <td>\n|   "a"\n| <td>\n|   "b"\n')
     @unittest.skipUnless(bs4,'needs beautifulsoup4, soupsieve and html5lib as an oracle')
     def test_selectors_against_soupsieve(self):

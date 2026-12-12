@@ -1,0 +1,9 @@
+import "pkg:websocket" as ws
+import "std:vec"
+import "std:io"
+effect(fs) fn main(mode:i64,limit:i64) -> Arr u8 _
+  = let data=file_read(0,1048576) in check data.ok in
+    if mode==1 then ws::websocket_deflate_encode(1,data.value,true,"abcd").value else
+    let state=if mode==0 then ws::websocket_new(false,limit) else ws::websocket_deflate_new(false,limit) in
+    let fed=ws::websocket_feed(state,data.value) in
+    if !fed.ok then "invalid" else match vec_get(fed.events,vec_len(fed.events)-1) { None => "none",Some(item) => item.payload }

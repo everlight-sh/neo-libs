@@ -17,17 +17,17 @@ a test program under `tests/`; `document-store` has none in this repository.
 
 - Usable on their own within the stated profile: `jsonrpc`, `mcp` (stdio and Streamable HTTP),
   `websocket` (client and server), `html`, `dom`, `jwt`, `oauth2`, `postgres`,
-  `redis`, `sqlite` (reading only),
+  `redis`, `sqlite`,
   `web-security`, `web-cache` and `document-store`.
 - Narrow building blocks: `http-client` (pool bookkeeping only), `http-server`
   (streaming writer and SSE only), `providers` (three providers' text/tool
   profile), and the media and transport-security primitives `audio`, `rtp`,
   `opus-packet`, `stun` and `srtp`.
 
-The media packages do not add up to a realtime voice stack. Opus packet parsing
-is not an Opus audio codec, and STUN plus SRTP is not a WebRTC implementation.
-The executable [readiness check](tests/readiness.py) deliberately fails
-`--require full` while these gaps remain.
+The [media and transport profiles](docs/NEXT.md) cover fixed mono codecs,
+one ICE/DTLS component and an ordered data channel. Browser and live voice
+service interoperability remain unverified. The [readiness check](tests/readiness.py)
+deliberately fails `--require full` while these gaps remain.
 
 The cryptographic and security-sensitive code here and in the standard library
 is experimental and has not had an independent security audit.
@@ -39,21 +39,21 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | Package | Implemented profile | Main limitations |
 |---|---|---|
 | `jsonrpc` | JSON-RPC 2.0 envelopes, typed results/errors, duplicate-key rejection | No batch client |
-| `mcp` | Sequential initialization, tools/list pagination, tools/call, notifications, ping and deadlines over stdio and over Streamable HTTP (JSON and event-stream answers, session ids, plain or TLS 1.3) | No stream for messages the server sends on its own (GET), no resumption, no OAuth flow, no concurrent request multiplexer |
-| `providers` | Streaming decoders with one event vocabulary for OpenAI Responses, Anthropic Messages (text, tool use, thinking blocks kept with their signatures) and OpenAI-style chat completions; request, tool-result and continuation builders; one typed HTTP driver for all three | No non-streaming calls, no retries or fallbacks, no citations, no server-tool result handling; realtime sessions are in `realtime` |
-| `realtime` | Realtime model sessions over WebSocket (the OpenAI Realtime event protocol, current and beta event names): session set-up, audio in and out, transcripts, function calls released only when their response completed, interruption (cancel and truncate), orderly close; pure decoder and builders plus transport calls | Tested against a local peer only, not the live service; no WebRTC or SIP transport, no audio capture, playback, resampling or pacing |
-| `websocket` | Client upgrade and server handshake (request parsing, 101 answer, refusals, subprotocol choice), live TCP/TLS transport callbacks on both sides, a hub that serves many clients of one plain TCP listener from one task (non-blocking, per-client queues, slow clients closed), masking, fragmentation, control frames, automatic pong/close, bounded messages | No compression (permessage-deflate); the hub is plain TCP only (TLS per connection through the transport calls, or a terminating proxy) |
+| `mcp` | Initialization, tools, ping and notifications over stdio and Streamable HTTP, bounded stdio pipelines, resumable HTTP event responses and bearer token replacement | No unsolicited GET feed, automatic login or general multiplexing |
+| `providers` | Streaming decoders with one event vocabulary for OpenAI Responses, Anthropic Messages (text, tool use, thinking blocks kept with their signatures) and OpenAI-style chat completions; request, tool-result and continuation builders; HTTP/1.1 driver and caller-driven HTTP/2 streaming for all three | No non-streaming calls, no retries or fallbacks, no citations, no server-tool result handling; realtime sessions are in `realtime` |
+| `realtime` | Realtime model sessions over WebSocket (the OpenAI Realtime event protocol, current and beta event names): session set-up, audio in and out, transcripts, function calls released only when their response completed, interruption (cancel and truncate), bounded PCM queues, paced ticks, reconnect generations and orderly close; pure decoder and builders plus transport calls | Tested against a local peer only, not the live service; no WebRTC or SIP transport, caller owns devices and tick scheduling |
+| `websocket` | Client upgrade and server handshake (request parsing, 101 answer, refusals, subprotocol choice), live TCP/TLS transport callbacks on both sides, a hub that serves many clients of one plain TCP listener from one task (non-blocking, per-client queues, slow clients closed), masking, fragmentation, control frames, automatic pong/close, bounded messages | Optional permessage-deflate requires explicit negotiation with both contexts reset. The hub is plain TCP only (TLS per connection through the transport calls, or a terminating proxy) |
 | `http-client` | Origin-keyed bounded HTTP/1.1 keep-alive pool bookkeeping | Caller owns actual sockets, deadlines and eviction cleanup |
 | `http-server` | Chunked HTTP/1.1 streaming writer and SSE encoding/flush | No routing or authentication API |
 | [`web-security`](web-security/README.md) | Signed sessions with per-user revocation, CSRF, PBKDF2 passwords, file-locked rate limiting per account or client address | Application owns authorization and secret management |
 | [`web-cache`](web-cache/README.md) | Atomic TTL/tagged file cache with a fixed slot count, value cap and expiry sweep; bounded revalidation queue | No distributed coordination |
 | [`document-store`](document-store/README.md) | File-locked pure JSON transactions, fsync and atomic replacement | Local 16 MiB documents, no indexes or relational queries |
-| [`postgres`](postgres/README.md) | Native v3 wire, SCRAM-SHA-256, parameterized text queries and pool bookkeeping | Caller-owned verified TCP/TLS; no ORM, COPY or binary formats; real PostgreSQL 17.11 checked locally |
-| [`redis`](redis/README.md) | RESP2/RESP3 client: any command, pipelines, subscriptions, binary-safe values | Caller-owned TCP/TLS; no cluster, sentinel or pooling; tested against a protocol peer, not yet against a real server |
-| [`sqlite`](sqlite/README.md) | Reads SQLite database files (tables, rows by scan or rowid, overflow pages, JSON export) and writes them (create and drop tables; insert, put and delete rows by rowid, singly or in batches); written files pass SQLite's integrity check | No SQL; no writing of databases with indexes; every write lays out the whole file; no locking, journal, WITHOUT ROWID, UTF-16 or WAL |
+| [`postgres`](postgres/README.md) | v3 wire, SCRAM-SHA-256, text or binary Bind parameters, bounded COPY IN/OUT and pool bookkeeping | Caller owns TCP/TLS and binary encodings. Text query results only |
+| [`redis`](redis/README.md) | RESP2/RESP3 commands, pipelines, subscriptions, bounded idle pool, hash slots, MOVED/ASK and Sentinel helpers | Caller manages connection, routing, retries and failover |
+| [`sqlite`](sqlite/README.md) | Table and rowid reads, whole-file writes, cooperative transactions and captured WAL snapshot reads | No SQL engine, indexed writes, incremental updates, live WAL or native SQLite writer coordination |
 | [`jwt`](jwt/README.md) | Native RS256/JWKS signature and OIDC code-flow ID-token validation | RSA 2048–4096/e65537 only; no signing, discovery or encrypted JWT |
-| [`oauth2`](oauth2/README.md) | Authorization code, PKCE S256, browser/provider-bound state, optional OIDC ID token plus matching userinfo | No discovery, refresh-token lifecycle or real-provider validation yet |
-| `audio` | PCM16 and G.711 μ-law/A-law, G.722 at 64 kbit/s (bit-exact with a Go reference), resampling between 8, 16, 24 and 48 kHz, frame voice detection, duration/rate and voiced-sample checks | No Opus or MP3 coding |
+| [`oauth2`](oauth2/README.md) | Authorization code, PKCE S256, bound state, OIDC ID token and userinfo, same-origin discovery and token refresh | Caller owns trusted HTTPS transport, credential storage and provider integration |
+| `audio` | PCM16 and G.711 μ-law/A-law, G.722 at 64 kbit/s (bit-exact with a Go reference), resampling between 8, 16, 24 and 48 kHz, frame voice detection, duration/rate and voiced-sample checks, fixed mono Opus SILK and MP3 | Only the profiles in [the codec notes](docs/NEXT.md) |
 | `rtp` | RTP framing, a bounded reorder/loss policy checked against traces recorded from a Go reference implementation, and telephone events (RFC 4733 DTMF) | One source per queue; authenticate before admitting packets |
 | `opus-packet` | RFC 6716 TOC/frame packing validation and sample counts | **No PCM encoder/decoder, SILK/CELT, PLC or FEC** |
 | `stun` | Binding request, short-term and long-term integrity, fingerprint, IPv4 XOR addresses, any attribute read or written, error codes | IPv4 only; see `ice` and `turn` for the protocols built on it |
@@ -62,9 +62,10 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | `sip` | SIP messages, URIs and headers, stream framing, digest authentication (MD5, SHA-256, their -sess forms), RFC 3261 client and server transactions with timers, dialogs, DTMF by INFO; calls placed to and answered from a Go SIP stack over UDP | The caller owns sockets and clocks; no registrar, proxy, TLS/WebSocket transport or forking |
 | `rtcp` | Sender and receiver reports, source descriptions, goodbye, NACK, PLI, FIR and REMB, compound packets, receiver statistics (loss, jitter, round trip); bytes equal to a Go reference | No extended reports, transport-wide feedback or SRTCP (see `srtp`) |
 | `turn` | TURN client over UDP: allocate with long-term credentials, refresh and release, permissions, Send/Data indications, channel binding and channel data; checked against a Go TURN server | UDP to the server only; IPv4; no TCP allocations |
+| `webrtc` | Single-component ICE/DTLS and SRTP key setup, ordered SCTP data channel | One active stream, host signalling and packet delivery. No browser validation |
 | `ice` | ICE agent as a value: candidates and their SDP lines, pair priorities, connectivity checks, regular nomination, role conflict, peer-reflexive candidates, consent checks; connects to a Go ICE agent in both roles | The caller gathers candidates and owns the socket; no ICE-lite, TCP candidates, trickle signalling helpers or restarts |
-| `html` | WHATWG tokenizer: tags, attributes, comments, doctypes, processing instructions, script data escapes, RCDATA/RAWTEXT/PLAINTEXT, CDATA in foreign content, the full named-reference table; 6,703/6,703 html5lib-tests tokenizer cases that start in the data state | Other initial states are driven by the tree builder, not tested standalone; parse errors are not reported |
-| `dom` | DOM node store; WHATWG tree construction (all insertion modes, adoption agency, foster parenting, SVG/MathML, templates, fragments, customizable `<select>`): 1,947/1,958 html5lib tree-construction tests from web-platform-tests; CSS selectors (Selectors 4 subset) with querySelector/All and matches, checked against soupsieve; attribute and text mutation | No `<selectedcontent>` mirroring, declarative shadow roots, :has() or pseudo-elements; scripted tests need a JS engine |
+| `html` | WHATWG tokenizer: tags, attributes, comments, doctypes, processing instructions, script data escapes, RCDATA/RAWTEXT/PLAINTEXT, CDATA in foreign content, the full named-reference table; 6,700/6,700 html5lib-tests tokenizer cases that start in the data state | Other initial states are driven by the tree builder, not tested standalone; parse errors are not reported |
+| `dom` | DOM node store; WHATWG tree construction (all insertion modes, adoption agency, foster parenting, SVG/MathML, templates, fragments, parser-time single-select `<selectedcontent>` mirroring): 1,967/1,973 html5lib tree-construction tests from web-platform-tests; CSS selectors (Selectors 4 subset) with querySelector/All, matches and relative :has() selectors, checked against soupsieve; attribute and text mutation | No live selection updates, declarative shadow roots, nested :has() or pseudo-elements; scripted tests need a JS engine |
 
 See [API/profile notes](docs/API.md) and the [readiness matrix](docs/readiness.json).
 
@@ -115,9 +116,9 @@ are experimental and have not had an independent security audit.
 
 ## Build and test
 
-With `neo` (0.2.4 or later) on `PATH`, from this directory. The `sip` and
-`turn` packages and the resampler in `audio` use `std:md5` and the sine and
-cosine of `std:math`, which need Neo 0.2.21 or later:
+Run from this directory using the companion development build of Neo.
+It includes the record ownership correction needed for the WebRTC tests.
+The released v0.4.0 source remains available for Neo 0.2.21.
 
 ```sh
 neo pkg verify
@@ -136,7 +137,10 @@ Some tests need optional inputs and are skipped without them:
   checkout) and `TREE_CONSTRUCTION_TESTS` (the web-platform-tests
   `html/syntax/parsing/resources` directory). The selector checks need
   beautifulsoup4, soupsieve and html5lib.
-- The Opus packet framing test needs libopus.
+- The Opus comparisons use libopus and the MP3 comparison uses FFmpeg.
+- Set `ICE_PEER`, `SIP_PEER`, `TURN_PEER` and `NEO_CHANNEL_PEER` to the
+  corresponding Go peer executables built under `tests/peers/`.
+- Redis integration uses a temporary loopback instance of redis-server or valkey-server.
 
 The G.711 and RTP reorder expectations in `tests/fixtures/` were recorded from
 a Go reference implementation that is not part of this repository; the tests
@@ -145,10 +149,9 @@ RFC 3711 key-derivation vectors and for sender nonce-reuse rejection only:
 this repository has no interoperability test for SRTP/SRTCP packet protection,
 decryption or replay handling.
 
-A few Neo test programs are built and run individually rather than through
-`unittest`: `tests/oauth2.neo`, `tests/web_foundations.neo`,
-`tests/postgres_real.neo` and the wire peer `tests/postgres_peer.py`. The
-package READMEs describe them.
+Run `tests/web_foundations.neo` separately with a temporary directory
+as its only argument. See [the PostgreSQL notes](postgres/README.md)
+for the standalone `tests/postgres_real.neo` server check.
 
 Set `NEO_TARGET=aarch64-unknown-linux-gnu` inside a native Linux ARM64 tools
 environment. Build outputs are separated by target. Set
@@ -171,24 +174,18 @@ shared libraries, ELF interpreter or imported functions. Tests audit ELF headers
 and undefined symbols and run selected executables in an empty chroot containing
 only the executable. Kernel networking and random generation remain OS services.
 
-On macOS, Apple's loader still requires a `libSystem` load command even though
-these binaries import no C functions. The strict **no shared-library dependency**
-claim is therefore Linux-specific. Python, LLVM, OpenSSL/libopus test tools,
-certificates, DNS configuration and provider services are not bundled runtimes.
-A deliberately configured external MCP tool is application functionality, not
-an outsourced implementation of a Neo protocol.
+On Apple Silicon, tests allow only `_dladdr` and `_dispatch_apply_f` imports
+from libSystem. The standalone guarantee applies to Linux. Python, Go,
+OpenSSL, libopus and FFmpeg are independent test peers.
 
 ## Evidence and remaining work
 
 [Verification](docs/VERIFICATION.md) records completed tests and the Linux ELF
 and empty-root audit.
 
-A realtime voice stack would still need: a real pure-Neo Opus encoder and
-decoder; DTLS handshake/authentication/exporter; complete ICE/TURN/SDP and
-SCTP/data channels; WebRTC orchestration and browser/provider interoperability;
-full-duplex pacing, backpressure, interruption/recovery. Wider TLS/PKIX/network
-interoperability and security review also remain. Existing tests establish the
-supported profiles and nothing beyond them.
+See [implementation limits and test commands](docs/NEXT.md) for the current
+profiles. Broader codec and network interoperability, live voice workloads
+and independent security review remain open.
 
 ## Licence
 

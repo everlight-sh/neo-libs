@@ -1,3 +1,4 @@
+import "std:http2"
 import "std:http_client"
 import "std:json"
 import "std:sse"
@@ -177,11 +178,12 @@ private fn provider_calls_ready(calls:Vec<ProviderCall>,move out:Vec<ProviderEve
 ; messages_assistant returns the assistant turn to send back unchanged.
 ; Limits: 64 blocks, 32 tool calls, 1 MiB of input per call, 1 MiB of text and
 ; thinking together. Citations deltas are not kept.
-private type MessageBlock = { index:i64,kind:i64,text:Arr u8 _,signature:Arr u8 _,start:Json,open:bool }
-sealed type Messages = { id:Arr u8 _,blocks:Vec<MessageBlock>,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,stop:Arr u8 _,terminal:bool,failed:bool }
+private type MessageBlock = { index:i64,kind:i64,parts:Arr Arr u8 _ _,text:Arr u8 _,signature:Arr u8 _,start:Json,open:bool }
+sealed type Messages = { top:JsonFieldDecoder,delta:JsonFieldDecoder,id:Arr u8 _,blocks:Vec<MessageBlock>,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,stop:Arr u8 _,terminal:bool,failed:bool }
 type MessagesFeed = { state:Messages,events:Vec<ProviderEvent>,ok:bool,error:Error }
 fn messages_new() -> Messages
-  = Messages { id="",blocks=vec_empty::<MessageBlock>(),calls=vec_empty::<ProviderCall>(),items=vec_empty::<Json>(),text_bytes=0,stop="",terminal=false,failed=false }
+  = Messages { top=json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "index" else "delta"),
+      delta=json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "text" else "thinking"),id="",blocks=vec_empty::<MessageBlock>(),calls=vec_empty::<ProviderCall>(),items=vec_empty::<Json>(),text_bytes=0,stop="",terminal=false,failed=false }
 ; "end_turn", "tool_use", "max_tokens", "refusal", ...; empty until the message says.
 fn messages_stop_reason(borrow state:Messages) -> Arr u8 _ = str_slice(state.stop,0,len(state.stop))
 private fn messages_error(move state:Messages,code:i64,message:Arr u8 _) -> MessagesFeed
@@ -202,11 +204,21 @@ private fn messages_started(move state:Messages,doc:Json) -> MessagesFeed
       let duplicate=loop(i=0,found=false) while !found && i<vec_len(state.calls) next(i+1,str_equal(provider_at(state.calls,i).id,id.value)) yield found in
       if !id.ok || len(id.value)==0 || !name.ok || len(name.value)==0 || duplicate || vec_len(state.calls)>=32 then messages_error(state,71,"invalid or duplicate tool call") else
       let call=ProviderCall { index=index.value,item=id.value,id=id.value,name=name.value,arguments="",done=false } in
-      messages_one(state with { blocks=vec_push(state.blocks,MessageBlock { index=index.value,kind=2,text="",signature="",start=block,open=true }),calls=vec_push(state.calls,call) },"tool_start","",call,block) else
+      messages_one(state with { blocks=vec_push(state.blocks,MessageBlock { index=index.value,parts=arr(i in 0..0) "",kind=2,text="",signature="",start=block,open=true }),calls=vec_push(state.calls,call) },"tool_start","",call,block) else
     let text=provider_text(block,if str_equal(kind.value,"thinking") then "thinking" else "text") in let signature=provider_text(block,"signature") in
     let code=if str_equal(kind.value,"text") then 1 else if str_equal(kind.value,"thinking") then 3 else 4 in
-    messages_quiet(state with { blocks=vec_push(state.blocks,MessageBlock { index=index.value,kind=code,text=if text.ok && code!=4 then text.value else "",
+    let size=if text.ok && code!=4 then len(text.value) else 0 in
+    if state.text_bytes+size>1048576 || signature.ok && len(signature.value)>1048576 then messages_error(state,27,"excessive initial content") else
+    messages_quiet(state with { text_bytes=state.text_bytes+size,blocks=vec_push(state.blocks,MessageBlock { index=index.value,parts=arr(i in 0..0) "",kind=code,text=if text.ok && code!=4 then text.value else "",
       signature=if signature.ok then signature.value else "",start=block,open=true }) })
+private fn messages_piece(move state:Messages,at:i64,block:MessageBlock,text:BytesResult) -> MessagesFeed
+  = if !text.ok || state.text_bytes+len(text.value)>1048576 then messages_error(state,27,"invalid or excessive provider text") else
+        if len(text.value)==0 then messages_quiet(state) else
+        ; Keep the tail small even when a long response arrives one word at a time.
+        let next_block=if len(block.text)>=2048 then block with { parts=push(block.parts,block.text),text=text.value }
+          else block with { text=concat(block.text,text.value) } in
+        messages_one(state with { text_bytes=state.text_bytes+len(text.value),blocks=vec_set(state.blocks,at,next_block) },
+          if block.kind==1 then "text" else "thinking",text.value,provider_empty_call(),json_value_null())
 private fn messages_changed(move state:Messages,doc:Json) -> MessagesFeed
   = let index=json_int(provider_member(doc,"index")) in let delta=provider_member(doc,"delta") in let kind=provider_text(delta,"type") in
     let at=messages_block_at(state.blocks,if index.ok then index.value else -1) in
@@ -215,10 +227,7 @@ private fn messages_changed(move state:Messages,doc:Json) -> MessagesFeed
       let empty=provider_empty_call() in
       if str_equal(kind.value,"text_delta") && block.kind==1 || str_equal(kind.value,"thinking_delta") && block.kind==3 then
         let text=provider_text(delta,if block.kind==1 then "text" else "thinking") in
-        if !text.ok || state.text_bytes+len(text.value)>1048576 then messages_error(state,27,"invalid or excessive provider text") else
-        if len(text.value)==0 then messages_quiet(state) else
-        messages_one(state with { text_bytes=state.text_bytes+len(text.value),blocks=vec_set(state.blocks,at,block with { text=concat(block.text,text.value) }) },
-          if block.kind==1 then "text" else "thinking",text.value,empty,json_value_null()) else
+        messages_piece(state,at,block,text) else
       if str_equal(kind.value,"signature_delta") && block.kind==3 then
         let text=provider_text(delta,"signature") in if !text.ok || len(block.signature)+len(text.value)>1048576 then messages_error(state,27,"invalid thinking signature") else
         messages_quiet(state with { blocks=vec_set(state.blocks,at,block with { signature=concat(block.signature,text.value) }) }) else
@@ -232,7 +241,7 @@ private fn messages_stopped(move state:Messages,doc:Json) -> MessagesFeed
   = let index=json_int(provider_member(doc,"index")) in let at=messages_block_at(state.blocks,if index.ok then index.value else -1) in
     match vec_get(state.blocks,at) { None => messages_error(state,71,"stop for an unknown content block"),Some(block) =>
       if !block.open || vec_len(state.items)>=128 then messages_error(state,71,"invalid content block stop") else
-      let closed=state with { blocks=vec_set(state.blocks,at,block with { open=false }) } in let empty=provider_empty_call() in
+      let closed=state with { blocks=vec_set(state.blocks,at,block with { open=false,parts=arr(i in 0..0) "",text="",signature="" }) } in let empty=provider_empty_call() in
       if block.kind==2 then
         let slot=messages_call_at(closed.calls,block.index) in let call=provider_at(closed.calls,slot) in
         let text=if len(str_trim(call.arguments))==0 then "{}" else call.arguments in let input=json_parse(text) in
@@ -240,13 +249,29 @@ private fn messages_stopped(move state:Messages,doc:Json) -> MessagesFeed
         let done=call with { arguments=text,done=true } in
         let item=json_parse(concat("{\"type\":\"tool_use\",\"id\":",json_quote(call.id),",\"name\":",json_quote(call.name),",\"input\":",json_encode(input.value),"}")).value in
         messages_one(closed with { calls=vec_set(closed.calls,slot,done),items=vec_push(closed.items,item) },"item_done","",done,item) else
-      let item=if block.kind==1 then json_parse(concat("{\"type\":\"text\",\"text\":",json_quote(block.text),"}")).value else
-        if block.kind==3 then json_parse(concat("{\"type\":\"thinking\",\"thinking\":",json_quote(block.text),",\"signature\":",json_quote(block.signature),"}")).value else block.start in
+      let content=if len(block.parts)==0 then block.text else str_concat_parts(push(block.parts,block.text)) in
+      let item=if block.kind==1 then json_parse(concat("{\"type\":\"text\",\"text\":",json_quote(content),"}")).value else
+        if block.kind==3 then json_parse(concat("{\"type\":\"thinking\",\"thinking\":",json_quote(content),",\"signature\":",json_quote(block.signature),"}")).value else block.start in
       messages_one(closed with { items=vec_push(closed.items,item) },"item_done","",empty,item) }
 fn messages_event(move state:Messages,event:SSEEvent) -> MessagesFeed
   = if state.failed then messages_error(state,9,"provider stream already failed") else
     if state.terminal then messages_error(state,71,"event after the end of the message") else
-    let parsed=json_parse(event.data) in let doc=parsed.value in let kind=provider_text(doc,"type") in
+    ; The common text and thinking deltas need only three fields at each level.
+    ; Unknown events and the less frequent tool/signature paths keep the full decoder.
+    let top=json_decode_object(event.data,state.top) in let event_type=json_field_text(top,0) in
+    if len(state.id)>0 && top.ok && event_type.ok && str_equal(event_type.value,"content_block_delta") then
+      (let view=json_field_view(top,2) in let fields=json_decode_object(view.raw,state.delta) in
+       let kind=json_field_text(fields,0) in let index=json_field_int(top,1) in
+       if !fields.ok || !kind.ok || !index.ok then messages_full(state,event) else
+       let at=messages_block_at(state.blocks,index.value) in
+       match vec_get(state.blocks,at) { None => messages_error(state,71,"delta for an unknown content block"),Some(block) =>
+         if !block.open then messages_error(state,71,"invalid content block delta") else
+         if block.kind==1 && str_equal(kind.value,"text_delta") then messages_piece(state,at,block,json_field_text(fields,1)) else
+         if block.kind==3 && str_equal(kind.value,"thinking_delta") then messages_piece(state,at,block,json_field_text(fields,2)) else
+         messages_full(state,event) })
+    else messages_full(state,event)
+private fn messages_full(move state:Messages,event:SSEEvent) -> MessagesFeed
+  = let parsed=json_parse(event.data) in let doc=parsed.value in let kind=provider_text(doc,"type") in
     if !parsed.ok || doc.kind!=6 || !kind.ok then messages_error(state,71,"invalid provider event") else
     if str_equal(kind.value,"ping") then messages_quiet(state) else
     if str_equal(kind.value,"error") then
@@ -449,3 +474,52 @@ effect(net,time,process) fn provider_http_read<C>(move state:ProviderHTTP<C>,dea
     let terminal=provider_http_terminal(current) in
     if current.ok && current.reader.done && !terminal then current with { ok=false,done=true,error=Error { code=5,message="truncated provider stream",position=0 } } else
       current with { done=current.reader.done || terminal || !current.ok }
+
+; One provider stream on an HTTP/2 connection. The caller owns ALPN, the
+; connection and event routing, so independent streams may be interleaved.
+type ProviderH2 = { stream:i64,provider:i64,status:i64,refused:bool,body:Arr u8 _,sse:SSE,
+  responses:Responses,messages:Messages,chat:Chat,events:Vec<ProviderEvent>,ok:bool,done:bool,error:Error }
+type ProviderH2Start = { conn:Http2,state:ProviderH2,retry:bool }
+fn provider_h2_start(move conn:Http2,provider:i64,host:Arr u8 _,path:Arr u8 _,body:Arr u8 _,headers:Arr HttpHeader h) -> ProviderH2Start
+  = let start=if provider<1 || provider>3 then
+      Http2Started { conn=conn,ok=false,stream=0,error=Error { code=22,message="unknown provider",position=0 },retry=false }
+      else http2_start(conn,"POST",path,host,body,16777216,headers) in
+    ProviderH2Start { conn=start.conn,retry=start.retry,state=ProviderH2 {
+      stream=start.stream,provider=provider,status=0,refused=false,body="",sse=sse_new(),responses=responses_new(),
+      messages=messages_new(),chat=chat_new(),events=vec_empty::<ProviderEvent>(),ok=start.ok,done= !start.ok,error=start.error } }
+private fn h2_terminal(borrow state:ProviderH2) -> bool
+  = if state.provider==1 then state.responses.terminal else if state.provider==2 then state.messages.terminal else state.chat.terminal
+private fn h2_error(move state:ProviderH2,code:i64,message:Arr u8 _) -> ProviderH2
+  = state with { ok=false,done=true,error=Error { code=code,message=message,position=0 } }
+private fn h2_provider_event(move state:ProviderH2,event:SSEEvent) -> ProviderH2
+  = if state.provider==1 then let fed=responses_event(state.responses,event) in state with { responses=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error } else
+    if state.provider==2 then let fed=messages_event(state.messages,event) in state with { messages=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error } else
+      let fed=chat_event(state.chat,event) in state with { chat=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error }
+private fn h2_valid_mime(borrow headers:Arr HttpHeader n) -> bool
+  = loop(i=0,ok=true) while ok && i<n next(i+1,check i>=0 && i<n in
+      if !str_equal(headers[i].name,"content-type") then true else
+      let mime=http_lower(str_trim(headers[i].value)) in str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;")) yield ok
+; Feed each event from http2_next. Events for other streams are ignored.
+; Continue to END_STREAM even after the model's terminal delta. On a
+; decoder error cancel this stream with http2_cancel or close the connection.
+fn provider_h2_feed(move input:ProviderH2,borrow event:Http2Event) -> ProviderH2
+  = let state=input with { events=vec_empty::<ProviderEvent>() } in
+    if state.done then state else
+    if event.kind==http2_event_failed() then state with { ok=false,done=true,error=event.error } else
+    if event.kind==http2_event_goaway() || event.stream!=state.stream then state else
+    if event.kind==http2_event_reset() then state with { ok=false,done=true,error=event.error } else
+    if event.kind==http2_event_headers() then state with { status=event.status,refused=event.status!=200 || !h2_valid_mime(event.headers) } else
+    if event.kind==http2_event_end() then
+      (if state.refused then h2_error(state,state.status,provider_refusal_text(state.body))
+       else if !h2_terminal(state) then h2_error(state,5,"truncated provider stream")
+       else state with { done=true }) else
+    if event.kind!=http2_event_data() then state else
+    if state.refused then
+      (let room=4096-len(state.body) in let n=len(event.data) in
+       if room<=0 then state else state with { body=concat(state.body,str_slice(event.data,0,if n<room then n else room)) }) else
+    if h2_terminal(state) then state else
+    let fed=sse_feed(state.sse,event.data,4194304) in
+    if !fed.ok then h2_error(state,27,"SSE event limit") else
+    loop(i=0,s=state with { sse=fed.state }) while s.ok && !h2_terminal(s) && i<vec_len(fed.events)
+      next(i+1,match vec_get(fed.events,i) { None => s,Some(e) => h2_provider_event(s,e) })
+      yield s with { done= !s.ok }

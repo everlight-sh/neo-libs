@@ -106,12 +106,15 @@ effect(net,time,process) fn pg_connect<C>(io:HttpIO<C>,user:Arr u8 n,database:Ar
     let connection=pg_send(initial,concat(pg_number(len(body)+4,4),body),deadline) in
     loop(state=PGAuth::<C> {connection=connection,nonce="",bare="",signature="",stage=0,verified=false,done=false},frames=0) while state.connection.ok && !state.done && frames<1000
       next(pg_auth_step(state,user,password,encrypted,deadline),frames+1) yield if state.done then state.connection else pg_broken(state.connection,71,"PostgreSQL startup did not finish")
-private fn pg_bind(params:Arr PGParam n)->BytesResult
+private fn pg_bind(params:Arr PGParam n,binary:bool)->BytesResult
   = if n>1024 then bytes_error(22,"Too many PostgreSQL parameters",0) else
-    let valid=loop(i=0,ok=true) while ok && i<n next(i+1,check i>=0 && i<n in len(params[i].value)<=1048576 && !str_find(params[i].value,"\0").present && utf8_valid(params[i].value)) yield ok in
-    if !valid then bytes_error(22,"Invalid PostgreSQL text parameter",0) else
-    let values=loop(i=0,out="") while i<n next(i+1,check i>=0 && i<n in concat(out,pg_number(if params[i].is_null then -1 else len(params[i].value),4),if params[i].is_null then "" else params[i].value)) yield out in
-    bytes_ok(concat("\0\0",pg_number(0,2),pg_number(n,2),values,pg_number(0,2)))
+    let size=loop(i=0,total=0) while total>=0 && total<=16777216 && i<n next(i+1,check i>=0 && i<n in
+      let value=params[i].value in if params[i].is_null then total+4 else
+      if len(value)>1048576 || !binary && (str_find(value,"\0").present || !utf8_valid(value)) then -1 else total+4+len(value)) yield total in
+    if size<0 || size>16777216 then bytes_error(22,"Invalid or excessive PostgreSQL parameters",0) else
+    let values=str_concat_parts(arr(i in 0..n) check i>=0 && i<n in
+      if params[i].is_null then pg_number(-1,4) else concat(pg_number(len(params[i].value),4),params[i].value)) in
+    bytes_ok(concat("\0\0",if binary && n>0 then concat(pg_number(1,2),pg_number(1,2)) else pg_number(0,2),pg_number(n,2),values,pg_number(0,2)))
 type PGColumns={ok:bool,names:Arr Arr u8 _ _}
 private type PGColumnScan={ok:bool,names:Vec<Arr u8 _>}
 private type PGRowScan={ok:bool,body:Arr u8 _}
@@ -137,9 +140,15 @@ private effect(net,time,process) fn pg_read_result<C>(state:PGReading<C>,deadlin
     if frame.kind==84 then let columns=pg_columns(frame.payload) in if columns.ok then state with {columns=columns.names} else state with {error=Error {code=71,message="Invalid PostgreSQL columns",position=0}} else
     if frame.kind==68 then let row=pg_row(frame.payload,state.columns) in if row.ok then state with {rows=json_array_builder_push(state.rows,row.value)} else state with {error=row.error} else
     if frame.kind==67 then state with {command=str_slice(frame.payload,0,len(frame.payload)-1)} else
-    if frame.kind==71 || frame.kind==72 || frame.kind==87 then state with {connection=pg_broken(state.connection,95,"PostgreSQL COPY is unsupported"),done=true,error=Error {code=95,message="PostgreSQL COPY is unsupported",position=0}} else state
+    if frame.kind==71 || frame.kind==72 || frame.kind==87 then state with {connection=pg_broken(state.connection,95,"Use the dedicated PostgreSQL COPY API"),done=true,error=Error {code=95,message="Use the dedicated PostgreSQL COPY API",position=0}} else state
 effect(net,time,process) fn pg_query<C>(connection:PGConnection<C>,sql:Arr u8 n,params:Arr PGParam m,deadline:i64)->PGResult<C>
-  = let bound=pg_bind(params) in let valid=connection.ok && n>0 && n<=65536 && !str_find(sql,"\0").present && utf8_valid(sql) && bound.ok in
+  = pg_bound(connection,sql,pg_bind(params,false),deadline)
+; All non-null values are binary in the server type's wire representation.
+; SQL casts determine input types. Result columns retain their text format.
+effect(net,time,process) fn pg_query_binary<C>(connection:PGConnection<C>,sql:Arr u8 _,params:Arr PGParam _,deadline:i64)->PGResult<C>
+  = pg_bound(connection,sql,pg_bind(params,true),deadline)
+private effect(net,time,process) fn pg_bound<C>(connection:PGConnection<C>,sql:Arr u8 n,bound:BytesResult,deadline:i64)->PGResult<C>
+  = let valid=connection.ok && n>0 && n<=65536 && !str_find(sql,"\0").present && utf8_valid(sql) && bound.ok in
     let sent=if !valid then pg_broken(connection,22,"Invalid PostgreSQL query or parameters") else pg_send(connection,
       concat(pg_packet("P",concat("\0",sql,"\0",pg_number(0,2))),pg_packet("B",bound.value),pg_packet("D","P\0"),pg_packet("E",concat("\0",pg_number(0,4))),pg_packet("S","")),deadline) in
     let result=loop(state=PGReading::<C> {connection=sent,rows=json_array_builder(),columns=arr(i in 0..0) "",command="",error=if sent.ok then no_error() else sent.error,done=false},frames=0) while state.connection.ok && !state.done && frames<100000
@@ -169,8 +178,46 @@ fn pg_pool_take<C>(pool:PGPool<C>,now:i64)->PGLease<C>
       match vec_get(pool.entries,i) {None=>out,Some(entry)=>if entry.since<0 || now<entry.since || now-entry.since>pool.ttl || !entry.connection.ok || !str_equal(entry.connection.transaction,"I") then vec_push(out,entry.connection) else out}) yield out in
     PGLease::<C> {pool=pool with {entries=entries},expired=expired,connection=match vec_get(pool.entries,found) {None=>None::<PGConnection<C>>(),Some(entry)=>Some::<PGConnection<C>>(entry.connection)}}
 fn pg_pool_put<C>(pool:PGPool<C>,connection:PGConnection<C>,now:i64)->PGReturn<C>
-  = check now>=0 in if !connection.ok || !str_equal(connection.transaction,"I") then PGReturn::<C> {pool=pool,accepted=false,evicted=Some::<PGConnection<C>>(connection)} else
+  = check now>=0 in if !connection.ok || len(connection.buffer)!=0 || !str_equal(connection.transaction,"I") then PGReturn::<C> {pool=pool,accepted=false,evicted=Some::<PGConnection<C>>(connection)} else
     let full=vec_len(pool.entries)>=pool.capacity in
     let entries=loop(i=if full then 1 else 0,out=vec_empty::<PGIdle<C>>()) while i<vec_len(pool.entries) next(i+1,match vec_get(pool.entries,i) {None=>out,Some(entry)=>vec_push(out,entry)}) yield out in
     PGReturn::<C> {pool=pool with {entries=vec_push(entries,PGIdle::<C> {connection=connection,since=now})},accepted=true,
       evicted=if full then match vec_get(pool.entries,0) {None=>None::<PGConnection<C>>(),Some(entry)=>Some::<PGConnection<C>>(entry.connection)} else None::<PGConnection<C>>()}
+
+; One trusted COPY statement via the simple-query protocol. The caller
+; supplies/receives the exact COPY payload (including any binary header).
+; On malformed or incomplete responses never put the socket back in a pool.
+type PGCopy<C> = {connection:PGConnection<C>,ok:bool,bytes:Arr u8 _,command:Arr u8 _,error:Error}
+private type PGTransfer<C> = {connection:PGConnection<C>,phase:i64,parts:Vec<Arr u8 _>,size:i64,command:Arr u8 _,error:Error}
+private effect(net,time,process) fn pg_copy_step<C>(move s:PGTransfer<C>,input:bool,borrow payload:Arr u8 _,limit:i64,deadline:i64)->PGTransfer<C>
+  = let f=pg_frame(s.connection,deadline) in let s=s with {connection=f.connection} in
+    if !f.ok then s with {error=f.connection.error} else
+    if f.kind==78 || f.kind==83 || f.kind==65 then s else
+    if f.kind==69 then s with {phase=3,error=Error {code=1,message=pg_message(f.payload),position=0}} else
+    if s.phase==0 && f.kind==(if input then 71 else 72) && len(f.payload)>=3 && len(f.payload)==3+2*pg_u16(f.payload,1) && str_byte(f.payload,0)<=1 then
+      (if !input then s with {phase=1} else
+       let sent=if len(payload)==0 then f.connection else pg_send(f.connection,pg_packet("d",payload),deadline) in
+       s with {connection=pg_send(sent,pg_packet("c",""),deadline),phase=2}) else
+    if s.phase==1 && f.kind==100 then (if len(f.payload)>limit-s.size then s with {connection=pg_broken(f.connection,27,"COPY output exceeds limit")} else
+      s with {size=s.size+len(f.payload),parts=vec_push(s.parts,f.payload)}) else
+    if s.phase==1 && f.kind==99 && len(f.payload)==0 then s with {phase=2} else
+    if s.phase==2 && f.kind==67 && str_starts(f.payload,"COPY ") && str_byte(f.payload,len(f.payload)-1)==0 then
+      s with {phase=3,command=str_slice(f.payload,0,len(f.payload)-1)} else
+    if s.phase==3 && f.kind==90 && (str_equal(f.payload,"I") || str_equal(f.payload,"T") || str_equal(f.payload,"E")) then
+      s with {phase=4,connection=f.connection with {transaction=f.payload}} else
+    s with {connection=pg_broken(f.connection,71,"Unexpected PostgreSQL COPY response")}
+private effect(net,time,process) fn pg_copy<C>(connection:PGConnection<C>,sql:Arr u8 n,input:bool,payload:Arr u8 m,limit:i64,deadline:i64)->PGCopy<C>
+  = if !connection.ok || n>65536 || !str_starts(sql,"COPY ") || str_find(sql,";").present || str_find(sql,"\0").present ||
+      !utf8_valid(sql) || m>16777216 || limit<0 || limit>16777216 then
+      PGCopy::<C> {connection=connection,ok=false,bytes="",command="",error=Error {code=22,message="Invalid COPY request",position=0}} else
+    let sent=pg_send(connection,pg_packet("Q",concat(sql,"\0")),deadline) in
+    let s=loop(i=0,s=PGTransfer::<C> {connection=sent,phase=0,parts=vec_empty::<Arr u8 _>(),size=0,command="",error=no_error()})
+      while i<100000 && s.connection.ok && s.phase!=4 next(i+1,pg_copy_step(s,input,payload,limit,deadline)) yield s in
+    let c=if !s.connection.ok || s.phase==4 then s.connection else pg_broken(s.connection,71,"Incomplete COPY response") in
+    let ok=c.ok && s.error.code==0 in let count=vec_len(s.parts) in check count>=0 in
+    PGCopy::<C> {connection=c,ok=ok,command=s.command,error=if c.ok then s.error else c.error,
+      bytes=if !ok || input then "" else str_concat_parts(arr(i in 0..count) match vec_get(s.parts,i) {None=>"",Some(part)=>part})}
+effect(net,time,process) fn pg_copy_in<C>(connection:PGConnection<C>,sql:Arr u8 _,payload:Arr u8 _,deadline:i64)->PGCopy<C>
+  = pg_copy(connection,sql,true,payload,0,deadline)
+effect(net,time,process) fn pg_copy_out<C>(connection:PGConnection<C>,sql:Arr u8 _,limit:i64,deadline:i64)->PGCopy<C>
+  = pg_copy(connection,sql,false,"",limit,deadline)

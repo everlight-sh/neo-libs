@@ -1,0 +1,30 @@
+import "../oauth2/src/lib.neo"
+import "std:io"
+private fn metadata(host:Arr u8 _) -> Arr u8 _
+  = concat("{\"issuer\":\"https://id.test/tenant\",\"authorization_endpoint\":\"https://id.test/auth\",",
+    "\"token_endpoint\":\"https://",host,"/token\",\"userinfo_endpoint\":\"https://id.test/profile\",\"jwks_uri\":\"https://id.test/keys\"}")
+private effect(fs,net,time,process) fn endpoint(url:HTTPURL,method:Arr u8 _,headers:Arr HttpHeader h,body:Arr u8 _) -> HttpResult
+  = if str_equal(method,"GET") then
+      check str_equal(url.target,"/tenant/.well-known/openid-configuration") && h==1 && len(body)==0 in
+      HttpResult {ok=true,status=200,body=metadata("id.test"),error=no_error()} else
+    check str_equal(url.target,"/token") && str_equal(method,"POST") && h==2 in
+    check str_equal(web_query_get(body,"grant_type").value,"refresh_token") && str_equal(web_query_get(body,"client_id").value,"app") in
+    let old=web_query_get(body,"refresh_token").value in
+    let data=if str_equal(old,"x&+y") then (check str_equal(web_query_get(body,"client_secret").value,"test&secret") in
+      "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"refresh_token\":\"r2\",\"expires_in\":1800}") else
+      if str_equal(old,"r2") then "{\"access_token\":\"b\",\"token_type\":\"bearer\"}" else
+      if str_equal(old,"malformed") then "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"refresh_token\":null}" else
+      "{\"access_token\":\"a\",\"access_token\":\"b\",\"token_type\":\"Bearer\"}" in
+    HttpResult {ok=true,status=200,body=data,error=no_error()}
+effect(fs,net,time,process) fn main() -> unit
+  = let http=OAuthHTTP {request=function(endpoint)} in let issuer="https://id.test/tenant" in let callback="https://app.test/callback" in
+    let p=oauth_discover(http,issuer,"app",callback,"openid") in check p.ok in
+    check !oauth_metadata(issuer,"app",callback,"openid",metadata("other.test")).ok in
+    check !oauth_metadata("https://id.test","app",callback,"openid",metadata("id.test")).ok in
+    let invalid=oauth_discover(http,"http://id.test","app",callback,"openid") in check !invalid.ok in
+    let issued=oauth_refresh(http,p,"x&+y","test&secret") in
+    check issued.ok && issued.expires_in==1800 && str_equal(issued.refresh,"r2") in
+    let refreshed=oauth_refresh(http,p,issued.refresh,"") in
+    check refreshed.ok && refreshed.expires_in== -1 && str_equal(refreshed.refresh,"r2") && str_equal(refreshed.access,"b") in
+    let dup=oauth_refresh(http,p,"duplicate","") in let bad=oauth_refresh(http,p,"malformed","") in
+    check !dup.ok && !bad.ok && len(bad.access)==0 in noop()

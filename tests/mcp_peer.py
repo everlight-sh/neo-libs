@@ -1,5 +1,6 @@
 """Independent newline JSON-RPC peer; validates actual MCP lifecycle and types."""
 import json,sys
+pending=[]
 initialized=False
 executions=0
 for line in sys.stdin:
@@ -22,6 +23,17 @@ for line in sys.stdin:
         executions+=1;assert executions==1
         args=request['params']['arguments'];assert isinstance(args['a'],int) and isinstance(args['b'],int)
         result={'content':[{'type':'text','text':str(args['a']+args['b'])}],'isError':False}
+    elif method in ('reverse','duplicate'):
+        pending.append(request['id'])
+        if method=='duplicate' and len(pending)==2:
+            for _ in range(2):
+                print(json.dumps(dict(jsonrpc='2.0',id=pending[0],result=None)),flush=True)
+        if method=='reverse' and len(pending)==3:
+            for i in [2,1,0]:
+                answer=dict(error=dict(code=-32601,message='unavailable')) if i==1 else dict(result=10*(i+1))
+                print(json.dumps(dict(jsonrpc='2.0',id=pending[i],**answer)),flush=True)
+            pending.clear()
+        continue
     elif method=='ping':result=None
     else:raise AssertionError(method)
     wire=json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result},ensure_ascii=False,separators=(',',':'))+'\n'

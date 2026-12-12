@@ -1,0 +1,60 @@
+{
+  "format": 1,
+  "packages": {
+    "neo-ice@0.1.0": {
+      "dependencies": {
+        "stun": "neo-stun@0.1.0"
+      },
+      "dependency_paths": {
+        "stun": "../stun"
+      },
+      "name": "neo-ice",
+      "path": "../ice",
+      "sha256": "dfc8de5fa722126e72c9b1e9b3df71ed56f3434f849c2adfbea294bdadca8d97",
+      "version": "0.1.0"
+    },
+    "neo-rtp@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-rtp",
+      "path": "../rtp",
+      "sha256": "752459b7f596fecbe1e6154ad9229e564355f64be4ceba685d7e9952ece02275",
+      "version": "0.1.0"
+    },
+    "neo-srtp@0.1.0": {
+      "dependencies": {
+        "rtp": "neo-rtp@0.1.0"
+      },
+      "dependency_paths": {
+        "rtp": "../rtp"
+      },
+      "name": "neo-srtp",
+      "path": "../srtp",
+      "sha256": "d366a1ae770e10165f33b1ef03da3181c39cc129cb1a7c8116d8a9d9beeda071",
+      "version": "0.1.0"
+    },
+    "neo-stun@0.1.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "neo-stun",
+      "path": "../stun",
+      "sha256": "433ad59afcd41befc0151a41df6cacdcd6ca202693a75216581c6ff62d8dd591",
+      "version": "0.1.0"
+    },
+    "neo-webrtc@0.1.0": {
+      "dependencies": {
+        "ice": "neo-ice@0.1.0",
+        "srtp": "neo-srtp@0.1.0"
+      },
+      "dependency_paths": {
+        "ice": "../ice",
+        "srtp": "../srtp"
+      },
+      "name": "neo-webrtc",
+      "path": ".",
+      "sha256": null,
+      "version": "0.1.0"
+    }
+  },
+  "root": "neo-webrtc@0.1.0"
+}

@@ -20,7 +20,8 @@ private effect(fs,net,env,time,process) fn exercise(url:Arr u8 _,trust:Arr u8 _,
     let started=mcp::mcp_http_initialize(arena,early.state,timer.value) in
     if !started.ok then concat(show("early",early),show("initialize",started)) else
     let session=mcp::mcp_http_session(started.state) in
-    let list=mcp::mcp_http_tools_list(arena,started.state,"",timer.value) in
+    let partial=mcp::mcp_http_tools_list(arena,started.state,"",timer.value) in
+    let list=if partial.ok then partial else mcp::mcp_http_resume(arena,partial.state,timer.value) in
     let add=mcp::mcp_http_tools_call(arena,list.state,"add",json_parse("{\"a\":20,\"b\":22}").value,timer.value) in
     let noted=mcp::mcp_http_take_notifications(add.state) in
     let slow=mcp::mcp_http_tools_call(arena,noted.state,"slow",json_parse("{}").value,timer.value) in

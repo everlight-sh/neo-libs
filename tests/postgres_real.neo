@@ -20,5 +20,16 @@ effect fn main(port:i64)->unit
     let rollback=pg_query(begin.connection,"ROLLBACK",empty,deadline.value) in check rollback.ok in
     let removed=pg_execute(rollback.connection,pg_delete("neo_rows",arr(i in 0..1) pg_field("id",pg_int(9223372036854775807))),deadline.value) in check removed.ok && removed.rows.count==1 in
     let count=pg_query(removed.connection,"SELECT count(*) AS count FROM neo_rows",empty,deadline.value) in check count.ok && str_equal(json_text(json_get(json_array_get(count.rows,0).value,"count").value).value,"0") in
-    let accepted=pg_pool_put(pg_pool::<PlainHTTPCapture>(1,1000),count.connection,1000) in check accepted.accepted in
-    let printed=print_out("PASS real PostgreSQL: SCRAM, parameterized CRUD, Unicode, NULL, int64, 100KB result, SQL recovery, transaction pool guard\n") in noop()
+    let binary=pg_query_binary(count.connection,"SELECT $1::integer AS n, encode($2::bytea,'hex') AS data",
+      arr(i in 0..2) if i==0 then pg_text("\0\0\0*") else pg_text("a\0b"),deadline.value) in check binary.ok in
+    let row=json_array_get(binary.rows,0).value in
+    check str_equal(json_text(json_get(row,"n").value).value,"42") && str_equal(json_text(json_get(row,"data").value).value,"610062") in
+    let data="1\tone\t\\N\n2\tcafé\ttext\n" in
+    let copied=pg_copy_in(binary.connection,"COPY neo_rows FROM STDIN",data,deadline.value) in
+    check copied.ok && str_equal(copied.command,"COPY 2") in
+    let output=pg_copy_out(copied.connection,"COPY (SELECT * FROM neo_rows ORDER BY id) TO STDOUT",len(data),deadline.value) in
+    check output.ok && str_equal(output.bytes,data) in
+    let rejected=pg_copy_in(output.connection,"COPY neo_rows FROM STDIN","invalid\n",deadline.value) in
+    check !rejected.ok && rejected.connection.ok in
+    let accepted=pg_pool_put(pg_pool::<PlainHTTPCapture>(1,1000),rejected.connection,1000) in check accepted.accepted in
+    let printed=print_out("PASS real PostgreSQL: SCRAM, binary Bind, COPY in/out, parameterized CRUD, Unicode, NULL, int64, 100KB result, SQL recovery, transaction pool guard\n") in noop()

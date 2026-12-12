@@ -1,3 +1,4 @@
+import "std:fs"
 import "std:strings"
 import "std:json"
 import "std:numbers"
@@ -447,3 +448,59 @@ fn sqlite_apply(borrow db:SqliteDb,borrow batch:SqliteBatch) -> SqliteWrite
 fn sqlite_insert(borrow db:SqliteDb,borrow table:Arr u8 t,borrow values:Arr SqliteValue n) -> SqliteWrite = sqlite_apply(db,sqlite_batch_insert(sqlite_batch(db,table),values))
 fn sqlite_put(borrow db:SqliteDb,borrow table:Arr u8 t,rowid:i64,borrow values:Arr SqliteValue n) -> SqliteWrite = sqlite_apply(db,sqlite_batch_put(sqlite_batch(db,table),rowid,values))
 fn sqlite_delete(borrow db:SqliteDb,borrow table:Arr u8 t,rowid:i64) -> SqliteWrite = sqlite_apply(db,sqlite_batch_delete(sqlite_batch(db,table),rowid))
+
+; Transactions for files exclusively managed by cooperating Neo writers.
+; Native SQLite uses different byte-range locks. Never mix the two writers.
+private effect(fs) fn sq_absent(path:Arr u8 _) -> bool
+  = let st=fs_stat(path,false) in !st.ok && st.error.code==2
+private fn sq_abort(error:Error) -> SqliteWrite
+  = SqliteWrite {ok=false,error=error,db=sqlite_open(""),rowid=0}
+private effect(fs,process) fn sq_locked<C>(path:Arr u8 _,context:C,update:Fn(C,SqliteDb)->SqliteWrite) -> SqliteWrite
+  = let stat=fs_stat(path,false) in
+    if !stat.ok && stat.error.code!=2 then sq_abort(stat.error) else
+    let clean=sq_absent(concat(path,"-journal")) in let wal=sq_absent(concat(path,"-wal")) in let shm=sq_absent(concat(path,"-shm")) in
+    if !clean || !wal || !shm || stat.ok && stat.kind!=8 then sq_abort(sq_error("unsafe SQLite file or sidecar present")) else
+    let raw=if stat.ok then fs_read(path) else bytes_ok("") in if !raw.ok then sq_abort(raw.error) else
+    let db=if stat.ok then sqlite_open(raw.value) else sqlite_new() in
+    if !db.ok then sq_abort(db.error) else
+    if sq_byte(db.data,18)!=1 || sq_byte(db.data,19)!=1 || len(db.data)!=db.pages*db.page then sq_abort(sq_error("transactions require a complete rollback-mode database")) else
+    let changed=update(context,db) in if !changed.ok then sq_abort(changed.error) else
+    if !changed.db.ok || len(changed.db.data)>16777216 || sq_byte(changed.db.data,18)!=1 || sq_byte(changed.db.data,19)!=1 then sq_abort(sq_error("invalid database output")) else
+    let saved=fs_atomic_replace_mode(path,changed.db.data,if stat.ok then bit_and(stat.mode,511) else 384) in
+    if saved.ok then changed else sq_abort(saved.error)
+effect(fs,process) fn sqlite_transaction<C>(path:Arr u8 _,context:C,update:Fn(C,SqliteDb)->SqliteWrite) -> SqliteWrite
+  = if !io_path_valid(path) then sq_abort(sq_error("invalid database path")) else
+    let fd=file_open(concat(path,".neo-lock"),3) in if !fd.ok then sq_abort(fd.error) else
+    let lock=file_lock(fd.value,true) in let result=if lock.ok then sq_locked(path,context,update) else sq_abort(lock.error) in
+    let closed=file_close(fd.value) in if closed.ok then result else sq_abort(closed.error)
+
+; Read a consistent pair of captured database and WAL files. A torn or
+; uncommitted suffix is ignored. Never modify or checkpoint the live files.
+private type SqChecksum = {a:i64,b:i64}
+private fn sq_wal_word(borrow data:Arr u8 _,at:i64,big:bool) -> i64
+  = if big then sq_u32(data,at) else sq_byte(data,at)+256*sq_byte(data,at+1)+65536*sq_byte(data,at+2)+16777216*sq_byte(data,at+3)
+private fn sq_checksum(borrow data:Arr u8 _,big:bool,at:i64,size:i64,seed:SqChecksum) -> SqChecksum
+  = loop(i=at,s=seed) while i<at+size next(i+8,
+    let a=bit_and(s.a+s.b+sq_wal_word(data,i,big),4294967295) in
+    SqChecksum {a=a,b=bit_and(s.b+a+sq_wal_word(data,i+4,big),4294967295)}) yield s
+private type SqWal = {valid:bool,checksum:SqChecksum,end:i64,pages:i64}
+private fn sq_frame(borrow wal:Arr u8 _,big:bool,at:i64,page:i64,s:SqWal) -> SqWal
+  = if sq_u32(wal,at)==0 || sq_u32(wal,at+8)!=sq_u32(wal,16) || sq_u32(wal,at+12)!=sq_u32(wal,20) then s with {valid=false} else
+    let sum1=sq_checksum(wal,big,at,8,s.checksum) in let sum2=sq_checksum(wal,big,at+24,page,sum1) in
+    if sum2.a!=sq_u32(wal,at+16) || sum2.b!=sq_u32(wal,at+20) then s with {valid=false} else
+    let pages=sq_u32(wal,at+4) in if pages==0 then s with {checksum=sum2} else SqWal {valid=true,checksum=sum2,end=at+page+24,pages=pages}
+fn sqlite_open_wal(borrow database:Arr u8 n,borrow wal:Arr u8 m) -> SqliteDb
+  = let db=sqlite_open(database) in if !db.ok || m==0 then db else
+    let magic=sq_u32(wal,0) in let big=magic==931071619 in let page=db.page in
+    if m<32 || m>67108864 || (!big && magic!=931071618) || sq_u32(wal,4)!=3007000 || sq_u32(wal,8)!=page ||
+       sq_byte(database,18)!=2 || sq_byte(database,19)!=2 then db with {ok=false,error=sq_error("incompatible WAL header")} else
+    let initial=sq_checksum(wal,big,0,24,SqChecksum {a=0,b=0}) in
+    if initial.a!=sq_u32(wal,24) || initial.b!=sq_u32(wal,28) then db with {ok=false,error=sq_error("WAL header checksum mismatch")} else
+    let last=loop(at=32,s=SqWal {valid=true,checksum=initial,end=32,pages=0}) while s.valid && at+24+page<=m
+      next(at+24+page,sq_frame(wal,big,at,page,s)) yield s in
+    if last.pages==0 then db else let size=page*last.pages in
+    if size>67108864 || size>n+m then db with {ok=false,error=sq_error("invalid WAL commit size")} else
+    check size>=0 in let storage=arr(i in 0..size) if i<n then database[i] else u8(0) in
+    let result=loop(at=32,out=storage) while at<last.end next(at+24+page,
+      let no=sq_u32(wal,at) in if no<1 || no>last.pages then out else byte_copy(out,(no-1)*page,str_slice(wal,at+24,at+24+page))) yield out in
+    let read=sqlite_open(result) in if read.page==page then read else read with {ok=false,error=sq_error("WAL changed page size")}

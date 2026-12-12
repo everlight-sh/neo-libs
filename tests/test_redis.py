@@ -17,6 +17,7 @@ class Peer:
             with c:
                 c.settimeout(15);self.talk(c)
         except Exception as error:self.errors.append(error)
+        finally:self.listener.close()
     def read(self,c,buffer):
         def line():
             nonlocal buffer
@@ -52,6 +53,9 @@ class Peer:
                 value=int(store.get(a[0],b'0'))+int(a[1]);store[a[0]]=b'%d'%value;c.sendall(b':%d\r\n'%value)
             elif name==b'HSET':hashes.setdefault(a[0],{})[a[1]]=a[2];c.sendall(b':1\r\n')
             elif name==b'HGETALL':c.sendall(array([bulk(x) for pair in hashes.get(a[0],{}).items() for x in pair]))
+            elif name==b'SENTINEL':
+                assert a==[b'get-master-addr-by-name',b'cache']
+                c.sendall(array([bulk(b'127.0.0.1'),bulk(b'6380')]))
             elif name==b'HELLO':
                 resp3=a==[b'3'];c.sendall(b'%3\r\n$6\r\nserver\r\n$4\r\npeer\r\n$5\r\nproto\r\n:3\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n')
             elif name==b'SUBSCRIBE':

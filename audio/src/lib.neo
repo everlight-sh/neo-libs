@@ -1,4 +1,6 @@
 import "std:strings"
+import "opus_nb.neo"
+import "mp3.neo"
 import "std:errors"
 import "g722.neo"
 import "resample.neo"

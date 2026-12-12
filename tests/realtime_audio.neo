@@ -1,0 +1,21 @@
+import "pkg:realtime" as rt
+import "std:strings"
+fn main() -> i64
+  = let a=rt::realtime_audio_new(4,20,2) in
+    let rejected=rt::realtime_capture(a,"bad") in check !rejected.accepted in
+    let a=rt::realtime_capture(a,"abcd").audio in let a=rt::realtime_capture(a,"efgh").audio in
+    let full=rt::realtime_capture(a,"ijkl") in check !full.accepted in
+    let first=rt::realtime_play(full.audio,1,"part","1234") in check first.accepted in
+    let second=rt::realtime_play(first.audio,1,"part","5678") in check second.accepted in
+    check !rt::realtime_play(second.audio,1,"part","9012").accepted in
+    let tick=rt::realtime_tick(second.audio,100) in
+    check tick.due && str_equal(tick.play,"1234") && str_equal(tick.append,rt::realtime_audio_append("abcd").value) in
+    check !rt::realtime_tick(tick.audio,119).due in
+    let stop=rt::realtime_interrupt(tick.audio) in
+    check str_equal(stop.cancel,rt::realtime_response_cancel()) && str_equal(stop.truncate,rt::realtime_truncate("part",20).value) in
+    check !rt::realtime_play(stop.audio,1,"part","late").accepted in
+    let tick=rt::realtime_tick(stop.audio,900) in
+    check tick.due && len(tick.play)==0 && str_equal(tick.append,rt::realtime_audio_append("efgh").value) in
+    check !rt::realtime_tick(tick.audio,900).due in
+    let fresh=rt::realtime_reconnect(rt::realtime_capture(tick.audio,"abcd").audio) in
+    check !rt::realtime_play(fresh,2,"old","late").accepted && len(rt::realtime_tick(fresh,901).append)==0 in 42

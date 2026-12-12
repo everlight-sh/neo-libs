@@ -5,19 +5,20 @@ import "std:reactor"
 import "std:arena"
 import "http.neo"
 
-; Transport-independent bounded sequential MCP client. Resources stay in an
+; Transport-independent bounded MCP client. Resources stay in an
 ; external Arena, and captures carry generational references instead of owners.
 type MCPTransport<C> = { context:C,read:Effect<fs,net,time,process>(C,i64)->BytesResult,write:Effect<fs,net,time,process>(C,Arr u8 _,i64)->IntResult }
-sealed type MCP<C> = { io:MCPTransport<C>,pending:Arr u8 _,next_id:i64,ready:bool,failed:bool,protocol:Arr u8 _,failure:Error,notifications:Vec<Json> }
+sealed type MCP<C> = { io:MCPTransport<C>,pending:Arr u8 _,last_id:i64,next_id:i64,ready:bool,failed:bool,protocol:Arr u8 _,failure:Error,notifications:Vec<Json> }
 type MCPReply<C> = { state:MCP<C>,ok:bool,finished:bool,result:Json,rpc_error:Json,error:Error }
 type MCPRead<C> = { state:MCP<C>,ok:bool,line:Arr u8 _,error:Error }
 type MCPProcess = { process:Ref<Process>,cancellation:Ref<Cancellation> }
 fn mcp_new<C>(io:MCPTransport<C>) -> MCP<C>
-  = MCP::<C> { io=io,pending="",next_id=1,ready=false,failed=false,protocol="",failure=no_error(),notifications=vec_empty::<Json>() }
+  = MCP::<C> { io=io,pending="",last_id=0,next_id=1,ready=false,failed=false,protocol="",failure=no_error(),notifications=vec_empty::<Json>() }
 private fn mcp_failure<C>(move state:MCP<C>,code:i64,message:Arr u8 _) -> MCPReply<C>
   = MCPReply::<C> { state=state with { failed=true,failure=Error { code=code,message=message,position=0 } },ok=false,finished=true,result=json_value_null(),rpc_error=json_value_null(),error=Error { code=code,message=message,position=0 } }
 private effect(fs,net,time,process) fn mcp_write<C>(io:MCPTransport<C>,wire:Arr u8 n,deadline:i64) -> IntResult
-  = let send=io.write in send(io.context,concat(json_compact(wire),"\n"),deadline)
+  = let send=io.write in let data=concat(json_compact(wire),"\n") in let sent=send(io.context,data,deadline) in
+    if sent.ok && sent.value!=len(data) then int_error(5,"short MCP write",0) else sent
 private effect(fs,net,time,process) fn mcp_read_step<C>(move state:MCP<C>,deadline:i64) -> MCP<C>
   = let read=state.io.read in let received=read(state.io.context,deadline) in
     if !received.ok || len(received.value)==0 || len(state.pending)+len(received.value)>1048576 then state with { failed=true,failure=if !received.ok then received.error else Error { code=if len(received.value)==0 then 5 else 27,message="MCP stream closed or exceeded limit",position=0 } } else
@@ -28,7 +29,7 @@ private effect(fs,net,time,process) fn mcp_line<C>(move state:MCP<C>,deadline:i6
     if filled.failed || !newline.present then MCPRead::<C> { state=filled,ok=false,line="",error=filled.failure } else
     let line=str_slice(filled.pending,0,newline.value) in let pending=str_slice(filled.pending,newline.value+1,len(filled.pending)) in
     MCPRead::<C> { state=filled with { pending=pending },ok=true,line=line,error=no_error() }
-private effect(fs,net,time,process) fn mcp_receive<C>(move state:MCP<C>,id:i64,deadline:i64) -> MCPReply<C>
+private effect(fs,net,time,process) fn mcp_receive<C>(move state:MCP<C>,id:i64,end_id:i64,deadline:i64) -> MCPReply<C>
   = loop(reply=MCPReply::<C> { state=state,ok=true,finished=false,result=json_value_null(),rpc_error=json_value_null(),error=no_error() },count=0) while reply.ok && !reply.finished && count<256 next(
     let line=mcp_line(reply.state,deadline) in if !line.ok then mcp_failure(line.state,line.error.code,line.error.message) else
     let message=rpc::rpc_decode(line.line) in
@@ -42,8 +43,8 @@ private effect(fs,net,time,process) fn mcp_receive<C>(move state:MCP<C>,id:i64,d
       let sent=mcp_write(line.state.io,response,deadline) in
       if !sent.ok then mcp_failure(line.state,sent.error.code,sent.error.message) else
         MCPReply::<C> { state=line.state,ok=true,finished=false,result=json_value_null(),rpc_error=json_value_null(),error=no_error() } else
-    if !rpc::rpc_id_equal(message.id,json_value_int(id)) then mcp_failure(line.state,71,"MCP response ID mismatch") else
-      MCPReply::<C> { state=line.state,ok=message.kind==3,finished=true,result=message.result,rpc_error=message.error,error=if message.kind==3 then no_error() else Error { code=5,message="MCP remote error",position=0 } },
+    let got=json_int(message.id) in if !got.ok || got.value<id || got.value>=end_id then mcp_failure(line.state,71,"MCP response ID mismatch") else
+      MCPReply::<C> { state=line.state with {last_id=got.value},ok=message.kind==3,finished=true,result=message.result,rpc_error=message.error,error=if message.kind==3 then no_error() else Error { code=5,message="MCP remote error",position=0 } },
     count+1) yield if count>=256 && !reply.finished then mcp_failure(reply.state,27,"MCP interleaved message limit") else reply
 ; The receive loop uses an explicit finished flag derived from envelope kind,
 ; not the result payload: a valid JSON-RPC result may itself be null.
@@ -54,7 +55,7 @@ effect(fs,net,time,process) fn mcp_request<C>(move state:MCP<C>,method:Arr u8 n,
     let id=state.next_id in let wire=rpc::rpc_request(id,method,params) in
     if !wire.ok then mcp_failure(state,wire.error.code,wire.error.message) else
     let sent=mcp_write(state.io,wire.value,deadline) in if !sent.ok then mcp_failure(state,sent.error.code,sent.error.message) else
-      mcp_receive(state with { next_id=id+1 },id,deadline)
+      mcp_receive(state with { next_id=id+1 },id,id+1,deadline)
 effect(fs,net,time,process) fn mcp_initialize<C>(move state:MCP<C>,deadline:i64) -> MCPReply<C>
   = let params=json_parse("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"neo-mcp\",\"version\":\"0.1.0\"}}").value in
     let reply=mcp_request(state,"initialize",params,deadline) in if !reply.ok then reply else
@@ -98,3 +99,32 @@ fn mcp_process_transport(process:Ref<Process>,cancellation:Ref<Cancellation>) ->
 type MCPNotifications<C> = { state:MCP<C>,messages:Vec<Json> }
 fn mcp_take_notifications<C>(move state:MCP<C>) -> MCPNotifications<C>
   = MCPNotifications::<C> { state=state with { notifications=vec_empty::<Json>() },messages=state.notifications }
+
+; Pipeline individual newline requests. Responses are returned in submission
+; order. A remote JSON-RPC error belongs to its slot. Framing errors, unknown
+; IDs and duplicates invalidate the connection. Never replay a partial write.
+type MCPCall = {method:Arr u8 _,params:Json}
+type MCPAnswer = {received:bool,ok:bool,result:Json,rpc_error:Json}
+type MCPPipeline<C> = {state:MCP<C>,ok:bool,answers:Arr MCPAnswer _,error:Error}
+private fn mcp_pipeline_wire(calls:Arr MCPCall n,start:i64) -> BytesResult
+  = loop(i=0,wire=bytes_ok("")) while wire.ok && i<n next(i+1,check i>=0 && i<n in
+    let call=calls[i] in let part=rpc::rpc_request(start+i,call.method,call.params) in
+    if !part.ok || str_equal(call.method,"initialize") then bytes_error(22,"invalid MCP pipeline request",i) else
+    if len(wire.value)+len(part.value)>=4096 then bytes_error(27,"MCP pipeline exceeds 4096 bytes",i) else
+    bytes_ok(concat(wire.value,json_compact(part.value),"\n"))) yield wire
+private effect(fs,net,time,process) fn mcp_pipeline_next<C>(move p:MCPPipeline<C>,start:i64,deadline:i64) -> MCPPipeline<C>
+  = let reply=mcp_receive(p.state,start,start+len(p.answers),deadline) in
+    if reply.state.failed then p with {state=reply.state,ok=false,error=reply.error} else
+    let at=reply.state.last_id-start in check at>=0 && at<len(p.answers) in
+    if p.answers[at].received then (let bad=mcp_failure(reply.state,71,"duplicate response ID") in
+      p with {state=bad.state,ok=false,error=bad.error}) else
+    p with {state=reply.state,answers=set(p.answers,at,MCPAnswer {received=true,ok=reply.ok,result=reply.result,rpc_error=reply.rpc_error})}
+effect(fs,net,time,process) fn mcp_pipeline<C>(move state:MCP<C>,calls:Arr MCPCall n,deadline:i64) -> MCPPipeline<C>
+  = let start=state.next_id in let empty=MCPAnswer {received=false,ok=false,result=json_value_null(),rpc_error=json_value_null()} in
+    let wire=if n<1 || n>32 || state.failed || !state.ready || start>=1000000000-n then bytes_error(22,"invalid MCP pipeline",0) else mcp_pipeline_wire(calls,start) in
+    if !wire.ok then MCPPipeline::<C> {state=state,ok=false,answers=arr(i in 0..0) empty,error=wire.error} else
+    let send=state.io.write in let sent=send(state.io.context,wire.value,deadline) in
+    if !sent.ok || sent.value!=len(wire.value) then (let bad=mcp_failure(state,5,"MCP pipeline write failed") in
+      MCPPipeline::<C> {state=bad.state,ok=false,answers=arr(i in 0..0) empty,error=bad.error}) else
+    loop(i=0,p=MCPPipeline::<C> {state=state with {next_id=start+n},ok=true,answers=arr(j in 0..n) empty,error=no_error()})
+      while p.ok && i<n next(i+1,mcp_pipeline_next(p,start,deadline)) yield p

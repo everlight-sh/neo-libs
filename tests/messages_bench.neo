@@ -1,0 +1,14 @@
+import "pkg:providers" as p
+import "std:sse"
+import "std:io"
+private fn event(data:Arr u8 _) -> SSEEvent = SSEEvent {data=data,event="",id="",retry= -1}
+private fn stream(piece:SSEEvent) -> i64
+  = let start=p::messages_event(p::messages_new(),event("{\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}")) in
+    let block=p::messages_event(start.state,event("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")) in
+    loop(j=0,feed=block) while feed.ok && j<10000 next(j+1,p::messages_event(feed.state,piece))
+      yield (check feed.ok in let closed=p::messages_event(feed.state,event("{\"type\":\"content_block_stop\",\"index\":0}")) in
+        check closed.ok in closed.state.text_bytes)
+effect(fs) fn main() -> unit
+  = let piece=event("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello world\"}}") in
+    let total=loop(i=0,total=0) while i<10 next(i+1,total+stream(piece)) yield total in
+    check total==1100000 in let printed=print_out(concat(int_text(total),"\n")) in noop()

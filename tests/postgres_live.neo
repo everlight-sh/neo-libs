@@ -14,7 +14,14 @@ effect fn main(port:i64,mode:i64) -> unit
     check query.ok in let printed=print_out(concat(json_encode(query.rows),"\n")) in
     let query=pg_query(query.connection,"select 1/0",arr(i in 0..0) pg_null(),deadline.value) in check !query.ok && query.connection.ok in
     let query=pg_query(query.connection,"select 42 as value",arr(i in 0..0) pg_null(),deadline.value) in check query.ok in
-    let returned=pg_pool_put(pg_pool::<PlainHTTPCapture>(1,1000),query.connection,1000) in check returned.accepted in
+    let binary=pg_query_binary(query.connection,"select $1::bytea, $2::int",arr(i in 0..2) if i==0 then pg_text("a\0b") else pg_null(),deadline.value) in
+    check binary.ok in
+    let copied=pg_copy_in(binary.connection,"COPY demo FROM STDIN","one\ntwo\n",deadline.value) in
+    check copied.ok && str_equal(copied.command,"COPY 2") in
+    let out=pg_copy_out(copied.connection,"COPY demo TO STDOUT",8,deadline.value) in
+    check out.ok && str_equal(out.bytes,"one\ntwo\n") in
+    let bad=pg_copy_out(out.connection,"COPY missing TO STDOUT",8,deadline.value) in check !bad.ok && bad.connection.ok in
+    let returned=pg_pool_put(pg_pool::<PlainHTTPCapture>(1,1000),bad.connection,1000) in check returned.accepted in
     let leased=pg_pool_take(returned.pool,1500) in check vec_len(leased.expired)==0 in
     let connection=match leased.connection {None=>query.connection,Some(value)=>value} in
     check match leased.connection {None=>false,Some(value)=>value.ok} in
@@ -22,4 +29,6 @@ effect fn main(port:i64,mode:i64) -> unit
     let expired=pg_pool_take(returned.pool,2600) in check vec_len(expired.expired)==1 in
     check match expired.connection {None=>true,Some(value)=>false} in
     let empty=pg_pool_take(expired.pool,2601) in check vec_len(empty.expired)==0 in
+    let overflow=pg_copy_out(connection,"COPY demo TO STDOUT",3,deadline.value) in
+    check !overflow.ok && !overflow.connection.ok && overflow.error.code==27 in
     let printed=print_out(concat(json_encode(query.rows),"\n")) in noop()

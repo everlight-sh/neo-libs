@@ -1,3 +1,4 @@
+import "std:deflate"
 import "sha1.neo"
 import "std:base64"
 import "std:json"
@@ -9,7 +10,7 @@ import "std:arena"
 
 type WSFrame = { ok:bool,complete:bool,fin:bool,opcode:i64,payload:Arr u8 _,used:i64 }
 type WSEvent = { opcode:i64,payload:Arr u8 _ }
-sealed type WebSocket = { buffer:Arr u8 _,fragment:Arr u8 _,opcode:i64,server:bool,limit:i64,failed:bool,closed:bool }
+sealed type WebSocket = { deflate:bool,compressed:bool,buffer:Arr u8 _,fragment:Arr u8 _,opcode:i64,server:bool,limit:i64,failed:bool,closed:bool }
 type WSFeed = { state:WebSocket,events:Vec<WSEvent>,ok:bool }
 private fn ws_opcode(op:i64) -> bool = op==0 || op==1 || op==2 || op==8 || op==9 || op==10
 private fn ws_utf8(text:Arr u8 _) -> bool = json_value_string(text).ok
@@ -18,13 +19,19 @@ private fn ws_close_valid(bytes:Arr u8 n) -> bool
     let code=str_byte(bytes,0)*256+str_byte(bytes,1) in
     (code>=1000 && code<=1014 && code!=1004 && code!=1005 && code!=1006 || code>=3000 && code<=4999) && ws_utf8(str_slice(bytes,2,n))
 fn websocket_new(server:bool,limit:i64) -> WebSocket
-  = WebSocket { buffer="",fragment="",opcode=0,server=server,limit=limit,failed=limit<1 || limit>16777216,closed=false }
-fn websocket_frame(bytes:Arr u8 n,server:bool,limit:i64) -> WSFrame
+  = WebSocket { deflate=false,compressed=false,buffer="",fragment="",opcode=0,server=server,limit=limit,failed=limit<1 || limit>16777216,closed=false }
+; Opt in only after both peers agree to both no_context_takeover parameters.
+fn websocket_deflate_new(server:bool,limit:i64) -> WebSocket
+  = websocket_new(server,limit) with { deflate=true }
+fn websocket_deflate_offer() -> Arr u8 _
+  = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+fn websocket_frame(bytes:Arr u8 n,server:bool,limit:i64) -> WSFrame = ws_frame(bytes,server,limit,false)
+private fn ws_frame(bytes:Arr u8 n,server:bool,limit:i64,deflate:bool) -> WSFrame
   = let empty=WSFrame { ok=true,complete=false,fin=false,opcode=0,payload="",used=0 } in
     if n<2 then empty else
     let first=str_byte(bytes,0) in let second=str_byte(bytes,1) in let code=bit_and(first,15) in
     let small=bit_and(second,127) in let masked=second>=128 in let prefix=if small<126 then 2 else if small==126 then 4 else 10 in
-    if limit<1 || limit>16777216 || bit_and(first,112)!=0 || !ws_opcode(code) || masked!=server || code>=8 && (first<128 || small>125) then empty with { ok=false } else
+    if limit<1 || limit>16777216 || bit_and(first,48)!=0 || bit_and(first,64)!=0 && (!deflate || code!=1 && code!=2) || !ws_opcode(code) || masked!=server || code>=8 && (first<128 || small>125) then empty with { ok=false } else
     if n<prefix then empty else
     let count=if small<126 then small else loop(i=2,value=0) while i<prefix && value<=limit next(i+1,value*256+str_byte(bytes,i)) yield value in
     if count>limit || small==126 && count<126 || small==127 && count<65536 then empty with { ok=false } else
@@ -40,17 +47,33 @@ private fn ws_consume(move feed:WSFeed,frame:WSFrame) -> WSFeed
       WSFeed { state=s with { buffer=rest,closed=frame.opcode==8 },events=vec_push(feed.events,WSEvent { opcode=frame.opcode,payload=frame.payload }),ok=true } else
     if frame.opcode==0 && s.opcode==0 || frame.opcode!=0 && s.opcode!=0 then WSFeed { state=s with { failed=true },events=feed.events,ok=false } else
     let opcode=if frame.opcode==0 then s.opcode else frame.opcode in
+    let compressed=if frame.opcode==0 then s.compressed else bit_and(str_byte(s.buffer,0),64)!=0 in
     let payload=concat(s.fragment,frame.payload) in
-    if len(payload)>s.limit || frame.fin && opcode==1 && !ws_utf8(payload) then WSFeed { state=s with { failed=true },events=feed.events,ok=false } else
-    WSFeed { state=s with { buffer=rest,fragment=if frame.fin then "" else payload,opcode=if frame.fin then 0 else opcode },
-      events=if frame.fin then vec_push(feed.events,WSEvent { opcode=opcode,payload=payload }) else feed.events,ok=true }
+    if len(payload)>s.limit then WSFeed { state=s with { failed=true },events=feed.events,ok=false } else
+    if !frame.fin then WSFeed { state=s with { buffer=rest,compressed=compressed,fragment=payload,opcode=opcode },events=feed.events,ok=true } else
+    ; Restore the sync flush tail, then append an empty final block so the
+    ; bounded raw inflater rejects both truncation and trailing bytes.
+    let decoded=if compressed then inflate_raw(concat(payload,"\x00\x00\xff\xff",deflate_last()),s.limit) else bytes_ok(payload) in
+    if !decoded.ok || opcode==1 && !ws_utf8(decoded.value) then WSFeed { state=s with { failed=true },events=feed.events,ok=false } else
+    WSFeed { state=s with { buffer=rest,fragment="",compressed=false,opcode=0 },
+      events=vec_push(feed.events,WSEvent { opcode=opcode,payload=decoded.value }),ok=true }
+private type WSPump = { feed:WSFeed,again:bool }
+private fn ws_advance(move feed:WSFeed) -> WSPump
+  = let frame=ws_frame(feed.state.buffer,feed.state.server,feed.state.limit,feed.state.deflate) in
+    WSPump { again=frame.ok && frame.complete,feed=if !frame.ok then WSFeed { state=feed.state with { failed=true },events=feed.events,ok=false }
+      else if frame.complete then ws_consume(feed,frame) else feed }
 fn websocket_feed(move state:WebSocket,chunk:Arr u8 n) -> WSFeed
   = if state.failed || n>33554460 then WSFeed { state=state with { failed=true },events=vec_empty::<WSEvent>(),ok=false } else
     let initial=WSFeed { state=state with { buffer=concat(state.buffer,chunk) },events=vec_empty::<WSEvent>(),ok=true } in
-    loop(feed=initial,again=true) while feed.ok && again next(
-      let frame=websocket_frame(feed.state.buffer,feed.state.server,feed.state.limit) in
-      if !frame.ok then WSFeed { state=feed.state with { failed=true },events=feed.events,ok=false } else if frame.complete then ws_consume(feed,frame) else feed,
-      websocket_frame(feed.state.buffer,feed.state.server,feed.state.limit).complete) yield feed
+    loop(p=WSPump { feed=initial,again=true }) while p.feed.ok && p.again next(ws_advance(p.feed)) yield p.feed
+; Send an uncompressed frame when compression would increase the wire size.
+fn websocket_deflate_encode(opcode:i64,payload:Arr u8 n,masked:bool,key:Arr u8 k) -> BytesResult
+  = if opcode!=1 && opcode!=2 || n>16777216 || opcode==1 && !ws_utf8(payload) then bytes_error(22,"invalid data message",0) else
+    let part=deflate_part(payload,1) in if !part.ok then part else
+    let size=len(part.value)-4 in
+    if size<0 || size>=n then websocket_encode(opcode,true,payload,masked,key) else
+    let encoded=websocket_encode(2,true,str_slice(part.value,0,size),masked,key) in
+    if !encoded.ok then encoded else let raw=encoded.value in check len(raw)>0 in bytes_ok(set(raw,0,u8(192+opcode)))
 fn websocket_encode(opcode:i64,fin:bool,payload:Arr u8 n,masked:bool,key:Arr u8 k) -> BytesResult
   = if !ws_opcode(opcode) || n>16777216 || masked && k!=4 || opcode>=8 && (!fin || n>125) || opcode==8 && !ws_close_valid(payload) || opcode==1 && fin && !ws_utf8(payload) then bytes_error(22,"invalid WebSocket frame",0) else
     let first=arr(i in 0..2) u8(if i==0 then opcode+(if fin then 128 else 0) else (if masked then 128 else 0)+(if n<126 then n else if n<65536 then 126 else 127)) in

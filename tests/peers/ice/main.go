@@ -21,7 +21,7 @@ func main() {
 		ufrag, pwd, rufrag, rpwd = rufrag, rpwd, ufrag, pwd
 	}
 	agent, err := ice.NewAgent(&ice.AgentConfig{NetworkTypes: []ice.NetworkType{ice.NetworkTypeUDP4}, CandidateTypes: []ice.CandidateType{ice.CandidateTypeHost}, PortMin: uint16(own), PortMax: uint16(own),
-		LocalUfrag: ufrag, LocalPwd: pwd, IncludeLoopback: true, MulticastDNSMode: ice.MulticastDNSModeDisabled, InterfaceFilter: func(name string) bool { return name == "lo" }})
+		LocalUfrag: ufrag, LocalPwd: pwd, IncludeLoopback: true, MulticastDNSMode: ice.MulticastDNSModeDisabled, InterfaceFilter: func(name string) bool { return name == "lo" || name == "lo0" }})
 	if err != nil {
 		panic(err)
 	}

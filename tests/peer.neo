@@ -1,0 +1,41 @@
+import "pkg:webrtc" as pc
+import "pkg:ice" as ice
+import "pkg:srtp" as media
+import "std:dtls"
+import "std:arena"
+import "std:strings"
+private fn bytes(seed:i64,n:i64)->Arr u8 _ = check n>=0 in arr(i in 0..n) u8(bit_and(seed*131+i*197+i*i*7+11,255))
+private fn agent(client:bool,port:i64,other:i64)->ice::IceAgent
+  = let alpha="alpha" in let beta="bravo" in let a="password-for-alpha-1234567" in let b="password-for-bravo-1234567" in
+    let x=ice::ice_agent(client,bytes(port,8),if client then alpha else beta,if client then a else b) in
+    let x=ice::ice_remote_credentials(x,if client then beta else alpha,if client then b else a) in
+    let x=ice::ice_add_local(x,ice::ice_host("127.0.0.1",port,1,100)) in ice::ice_add_remote(x,ice::ice_host("127.0.0.1",other,1,100))
+type Peers = {a:pc::Peer,b:pc::Peer}
+private fn deliver(from:pc::Peer,to:pc::Peer,port:i64,other:i64,now:i64)->Peers
+  = let tx=pc::peer_tick(from,now,bytes(now+port,12)) in
+    if len(tx.send)==0 then Peers {a=tx.peer,b=to} else
+    let rx=pc::peer_receive(to,0,"127.0.0.1",port,tx.send,now) in
+    let ack=pc::peer_receive(tx.peer,0,"127.0.0.1",other,rx.send,now) in
+    let rx2=pc::peer_receive(rx.peer,0,"127.0.0.1",port,ack.send,now) in
+    let ack2=pc::peer_receive(ack.peer,0,"127.0.0.1",other,rx2.send,now) in
+    Peers {a=ack2.peer,b=rx2.peer}
+private fn step(p:Peers,now:i64)->Peers
+  = let x=deliver(p.a,p.b,5001,5002,now) in let y=deliver(x.b,x.a,5002,5001,now) in Peers {a=y.b,b=y.a}
+private fn connect(wrong:bool)->Peers
+  = let alice=dtls_identity(bytes(1,32),bytes(2,8),"alice",1796860800,30) in let bob=dtls_identity(bytes(3,32),bytes(4,8),"bob",1796860800,30) in
+    let a=pc::peer_new(agent(true,5001,5002),alice,true,bytes(5,64),if wrong then alice.fingerprint else bob.fingerprint) in
+    let b=pc::peer_new(agent(false,5002,5001),bob,false,bytes(6,64),alice.fingerprint) in
+    check len(pc::peer_send(a,"early").send)==0 in
+    loop(i=1,p=Peers {a=a,b=b}) while i<100 && !p.a.failed && !p.b.failed && !(pc::peer_connected(p.a) && pc::peer_connected(p.b)) next(i+1,step(p,i*50)) yield p
+effect(fs,net,process) fn main()->i64
+  = let p=connect(false) in check pc::peer_connected(p.a) && pc::peer_connected(p.b) in
+    let tx=pc::peer_send(p.a,"hello") in
+    check len(pc::peer_receive(p.b,0,"127.0.0.1",5003,tx.send,5100).data)==0 in
+    let rx=pc::peer_receive(p.b,0,"127.0.0.1",5001,tx.send,5100) in check str_equal(rx.data,"hello") in
+    using arena=new_arena(16) in let a=pc::peer_media(arena,tx.peer,1,2) in let b=pc::peer_media(arena,rx.peer,2,1) in
+    let packet="\x80\x00\x00\x01\0\0\0\0\0\0\0\x01voice" in
+    let protected=media::srtp_encrypt(borrow_ref(a.outgoing),packet) in check protected.ok in
+    let incoming=pc::peer_receive(rx.peer,0,"127.0.0.1",5001,protected.value,5200) in
+    let decoded=media::srtp_decrypt(borrow_ref(b.incoming),incoming.protected_media) in check decoded.ok && str_equal(decoded.value,packet) in
+    let replay=media::srtp_decrypt(borrow_ref(b.incoming),incoming.protected_media) in check !replay.ok in
+    let wrong=connect(true) in check wrong.a.failed && !pc::peer_connected(wrong.a) in 42

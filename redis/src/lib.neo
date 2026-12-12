@@ -1,5 +1,6 @@
 import "std:transport"
 import "std:strings"
+import "std:queue"
 
 ; A Redis client: the RESP2 and RESP3 wire protocol over a transport (plain
 ; TCP or TLS), for Redis, Valkey and servers that speak the same protocol.
@@ -22,9 +23,8 @@ import "std:strings"
 ; transport failure, a malformed reply or a reply over 64 MiB has ok false
 ; and connection.ok false: close that connection.
 ;
-; Not here: cluster redirection, sentinel, connection pooling, client-side
-; caching.
-sealed type RedisConnection<C> = {io:HttpIO<C>,buffer:Arr u8 _,ok:bool,error:Error}
+; Routing decisions and socket ownership stay with the caller.
+sealed type RedisConnection<C> = {io:HttpIO<C>,buffer:Arr u8 _,pending:i64,poolable:bool,ok:bool,error:Error}
 sealed type RedisValue = {raw:Arr u8 _}
 type RedisReply<C> = {connection:RedisConnection<C>,ok:bool,value:RedisValue,error:Error}
 private fn rd_byte(borrow bytes:Arr u8 n,i:i64) -> i64 = if i>=0 && i<n then i64(bytes[i]) else -1
@@ -94,14 +94,15 @@ fn redis_field(borrow value:RedisValue,borrow name:Arr u8 _) -> RedisValue
 ; The bytes of a command: an array of its words as texts.
 fn redis_encode(borrow words:Arr Arr u8 _ n) -> Arr u8 _
   = loop(i=0,out=concat("*",int_text(n),"\r\n")) while i<n next(i+1,check i>=0 in concat(out,"$",int_text(len(words[i])),"\r\n",words[i],"\r\n")) yield out
-fn redis_connection<C>(io:HttpIO<C>) -> RedisConnection<C> = RedisConnection::<C> {io=io,buffer="",ok=true,error=Error {code=0,message="",position=0}}
+fn redis_connection<C>(io:HttpIO<C>) -> RedisConnection<C> = RedisConnection::<C> {io=io,buffer="",pending=0,poolable=true,ok=true,error=Error {code=0,message="",position=0}}
 fn redis_ok<C>(borrow connection:RedisConnection<C>) -> bool = connection.ok
 private fn rd_broken<C>(connection:RedisConnection<C>,code:i64,message:Arr u8 n) -> RedisConnection<C>
   = connection with {ok=false,error=Error {code=code,message=message,position=0}}
 effect(net,time,process) fn redis_send<C>(connection:RedisConnection<C>,words:Arr Arr u8 _ n,deadline:i64) -> RedisConnection<C>
   = if !connection.ok then connection else if n==0 then rd_broken(connection,22,"a Redis command needs at least one word") else
     let bytes=redis_encode(words) in let write=connection.io.write in let sent=write(connection.io.context,bytes,deadline) in
-    if !sent.ok || sent.value!=len(bytes) then rd_broken(connection,if sent.ok then 5 else sent.error.code,"Redis write failed") else connection
+    if !sent.ok || sent.value!=len(bytes) then rd_broken(connection,if sent.ok then 5 else sent.error.code,"Redis write failed") else
+      check n>0 in connection with {pending=connection.pending+1,poolable=connection.poolable && rd_stateless(words[0])}
 type RdFill<C> = {connection:RedisConnection<C>,end:i64}
 effect(net,time,process) fn redis_receive<C>(connection:RedisConnection<C>,deadline:i64) -> RedisReply<C>
   = let none=RedisValue {raw=""} in
@@ -115,7 +116,9 @@ effect(net,time,process) fn redis_receive<C>(connection:RedisConnection<C>,deadl
     let state=if filled.connection.ok && filled.end<0 then rd_broken(filled.connection,71,"the Redis reply is not RESP") else filled.connection in
     if !state.ok then RedisReply::<C> {connection=state,ok=false,value=none,error=state.error} else
     let value=RedisValue {raw=str_slice(state.buffer,0,filled.end)} in
-    let rest=state with {buffer=str_slice(state.buffer,filled.end,len(state.buffer))} in
+    let push_message=rd_byte(value.raw,0)==62 in
+    let rest=state with {buffer=str_slice(state.buffer,filled.end,len(state.buffer)),poolable=state.poolable && !push_message && state.pending>0,
+      pending=if state.pending>0 && !push_message then state.pending-1 else state.pending} in
     if redis_is_error(value) then RedisReply::<C> {connection=rest,ok=false,value=value,error=Error {code=1,message=redis_text(value),position=0}} else
     RedisReply::<C> {connection=rest,ok=true,value=value,error=Error {code=0,message="",position=0}}
 effect(net,time,process) fn redis_command<C>(connection:RedisConnection<C>,words:Arr Arr u8 _ n,deadline:i64) -> RedisReply<C>
@@ -150,3 +153,48 @@ effect(net,time,process) fn redis_publish<C>(connection:RedisConnection<C>,chann
 ; SUBSCRIBE: the reply confirms it; after that redis_receive gives each
 ; message as an array (or push) of "message", the channel and the text.
 effect(net,time,process) fn redis_subscribe<C>(connection:RedisConnection<C>,channel:Arr u8 _,deadline:i64) -> RedisReply<C> = redis_command(connection,rd_words2("SUBSCRIBE",channel),deadline)
+
+; One pool per endpoint and security context. Unknown and state-changing
+; commands permanently opt the connection out of idle reuse.
+private fn rd_stateless(word:Arr u8 _) -> bool
+  = str_equal(word,"PING") || str_equal(word,"GET") || str_equal(word,"SET") || str_equal(word,"DEL") ||
+    str_equal(word,"EXISTS") || str_equal(word,"INCRBY") || str_equal(word,"PEXPIRE") || str_equal(word,"HGET") ||
+    str_equal(word,"HSET") || str_equal(word,"HGETALL") || str_equal(word,"LPUSH") || str_equal(word,"RPOP") || str_equal(word,"PUBLISH")
+fn redis_pool<C>(capacity:i64) -> Queue<RedisConnection<C>>
+  = check capacity>0 && capacity<=1024 in queue_new::<RedisConnection<C>>(capacity)
+fn redis_pool_put<C>(move pool:Queue<RedisConnection<C>>,connection:RedisConnection<C>) -> QueuePush<RedisConnection<C>>
+  = if !connection.ok || !connection.poolable || connection.pending!=0 || len(connection.buffer)!=0 then
+    QueuePush::<RedisConnection<C>> {queue=pool,accepted=false} else queue_push(pool,connection)
+fn redis_pool_take<C>(move pool:Queue<RedisConnection<C>>) -> QueueTake<RedisConnection<C>> = queue_take(pool)
+
+; Redis cluster uses CRC16/XMODEM over the first nonempty {...} when
+; the first opening brace has a matching, non-adjacent closing brace.
+fn redis_slot(key:Arr u8 n) -> i64
+  = let brace=str_find(key,"{") in let start=if brace.present then brace.value+1 else n in
+    let end=loop(i=start) while i<n && rd_byte(key,i)!=125 next(i+1) yield i in
+    let tag=end<n && end>start in
+    let crc=loop(i=if tag then start else 0,c=0) while i<(if tag then end else n) next(i+1,
+      loop(j=0,v=bit_xor(c,rd_byte(key,i)*256)) while j<8 next(j+1,
+        bit_and(bit_xor(v*2,if v>=32768 then 4129 else 0),65535)) yield v) yield c in bit_and(crc,16383)
+type RedisRoute = {ok:bool,ask:bool,slot:i64,host:Arr u8 _,port:i64}
+private fn rd_route(host:Arr u8 n,port:i64,slot:i64,ask:bool) -> RedisRoute
+  = let valid=n>0 && n<=255 && port>0 && port<=65535 &&
+      loop(i=0,ok=true) while ok && i<n next(i+1,let c=rd_byte(host,i) in
+        c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c==45 || c==46 || c==58) yield ok in
+    RedisRoute {ok=valid,ask=ask,slot=slot,host=host,port=port}
+; Check the returned destination against the application's trusted topology
+; before opening a socket. ASK applies once, MOVED changes slot ownership.
+fn redis_redirect(error:Error,key:Arr u8 _) -> RedisRoute
+  = let text=error.message in let ask=str_starts(text,"ASK ") in let from=if ask then 4 else 6 in
+    let bad=rd_route("",0,-1,false) in if error.code!=1 || (!ask && !str_starts(text,"MOVED ")) || len(text)>300 then bad else
+    let space=loop(i=from) while i<len(text) && rd_byte(text,i)!=32 next(i+1) yield i in
+    let slot=rd_number(text,from,space) in if slot<0 || slot!=redis_slot(key) then bad else
+    let colon=loop(i=len(text)-1) while i>space && rd_byte(text,i)!=58 next(i-1) yield i in
+    if colon<=space+1 then bad else rd_route(str_slice(text,space+1,colon),rd_number(text,colon+1,len(text)),slot,ask)
+effect(net,time,process) fn redis_asking<C>(c:RedisConnection<C>,deadline:i64) -> RedisReply<C>
+  = redis_command(c,arr(i in 0..1) "ASKING",deadline)
+effect(net,time,process) fn redis_sentinel_lookup<C>(c:RedisConnection<C>,name:Arr u8 _,deadline:i64) -> RedisReply<C>
+  = redis_command(c,rd_words3("SENTINEL","get-master-addr-by-name",name),deadline)
+fn redis_sentinel_address(value:RedisValue) -> RedisRoute
+  = if redis_kind(value)!=6 || redis_count(value)!=2 then rd_route("",0,-1,false) else
+    let port=redis_text(redis_item(value,1)) in rd_route(redis_text(redis_item(value,0)),rd_number(port,0,len(port)),-1,false)

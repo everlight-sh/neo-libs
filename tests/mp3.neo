@@ -1,0 +1,6 @@
+import "pkg:audio" as audio
+import "std:strings"
+import "std:io"
+effect(fs,env) fn main()->unit
+  = let data=file_read(0,1048576) in check data.ok in let result=if str_equal(cli_arg(1).value,"decode") then audio::mp3_decode_mono48(data.value) else audio::mp3_encode_mono48(data.value) in
+    let out=print_out(if result.ok then result.value else "unsupported") in noop()

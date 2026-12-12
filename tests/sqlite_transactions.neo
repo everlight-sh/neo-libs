@@ -1,0 +1,13 @@
+import "std:json"
+import "pkg:sqlite" as sq
+import "std:fs"
+private fn edit(mode:Arr u8 _,db:sq::SqliteDb) -> sq::SqliteWrite
+  = if str_equal(mode,"init") then sq::sqlite_create_table(db,"CREATE TABLE stuff(value TEXT)") else
+    let change=sq::sqlite_insert(db,"stuff",arr(i in 0..1) sq::sqlite_string(mode)) in
+    if str_equal(mode,"abort") then sq::sqlite_drop_table(change.db,"absent") else change
+effect(fs,env,process) fn main() -> unit
+  = let path=cli_arg(1).value in let mode=cli_arg(2).value in
+    if str_equal(mode,"wal") then (let raw=fs_read(path) in let log=fs_read(concat(path,"-wal")) in check raw.ok && log.ok in
+      let db=sq::sqlite_open_wal(raw.value,log.value) in
+      let printed=print_out(if !db.ok then "invalid" else json_encode(sq::sqlite_json(db,sq::sqlite_table(db,"stuff"),10).value)) in noop()) else
+    let write=sq::sqlite_transaction(path,mode,function(edit)) in let printed=print_out(if write.ok then "ok" else "aborted") in noop()

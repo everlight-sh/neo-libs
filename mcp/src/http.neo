@@ -27,7 +27,7 @@ type MCPHttpLink = { socket:Ref<Socket>,session:Option<Ref<TlsSession>>,idle_sin
 ; connections counts the connections opened. limit bounds a response body and a
 ; single event (4 MiB); idle_limit is in milliseconds (10 s).
 sealed type MCPHttp = { url:HttpUrl,roots:Arr Certificate _,headers:Arr HttpHeader _,link:Option<MCPHttpLink>,session_id:Arr u8 _,protocol:Arr u8 _,
-  next_id:i64,ready:bool,notifications:Vec<Json>,connections:i64,idle_limit:i64,limit:i64 }
+  cursor:Arr u8 _,resume_id:i64,next_id:i64,ready:bool,notifications:Vec<Json>,connections:i64,idle_limit:i64,limit:i64 }
 type MCPHttpOpen = { ok:bool,state:MCPHttp,error:Error }
 ; status: the HTTP status of the answer, 0 when none arrived. error.code 2: the
 ; server no longer knows the session (initialize again); 13: it wants
@@ -42,7 +42,7 @@ private type MCPHttpStream = { state:MCPHttp,reader:HttpReader,sse:SSE,finished:
 fn mcp_http_new(url:Arr u8 n,roots:Arr Certificate r,headers:Arr HttpHeader h) -> MCPHttpOpen
   = let parsed=http_url_parse(url) in
     MCPHttpOpen { ok=parsed.ok,error=if parsed.ok then no_error() else Error { code=22,message=parsed.error,position=0 },
-      state=MCPHttp { url=parsed,roots=roots,headers=headers,link=None::<MCPHttpLink>(),session_id="",protocol="",next_id=1,ready=false,
+      state=MCPHttp { url=parsed,roots=roots,headers=headers,link=None::<MCPHttpLink>(),session_id="",protocol="",cursor="",resume_id=0,next_id=1,ready=false,
         notifications=vec_empty::<Json>(),connections=0,idle_limit=10000,limit=4194304 } }
 fn mcp_http_session(borrow state:MCPHttp) -> Arr u8 _ = str_slice(state.session_id,0,len(state.session_id))
 private fn mcp_http_fail(move state:MCPHttp,status:i64,code:i64,message:Arr u8 n) -> MCPHttpReply
@@ -121,6 +121,7 @@ private effect(fs,net,time,process) fn mcp_http_message(arena:Arena,move stream:
 private effect(fs,net,time,process) fn mcp_http_events(arena:Arena,move stream:MCPHttpStream,events:Vec<SSEEvent>,id:i64,deadline:i64) -> MCPHttpStream
   = loop(i=0,stream=stream) while stream.ok && !stream.finished && i<vec_len(events) next(i+1,
       match vec_get(events,i) { None => stream,Some(event) =>
+        let stream=stream with {state=stream.state with {cursor=event.id,resume_id=id}} in
         let text=str_trim(event.data) in if len(text)==0 then stream else mcp_http_message(arena,stream,text,id,deadline) }) yield stream
 private effect(fs,net,time,process) fn mcp_http_stream_step(arena:Arena,link:MCPHttpLink,move stream:MCPHttpStream,id:i64,deadline:i64) -> MCPHttpStream
   = let reader=mcp_http_next(link,stream.reader,deadline) in
@@ -140,9 +141,27 @@ private effect(fs,net,time,process) fn mcp_http_document(arena:Arena,move stream
 ; POSTs one message and reads its answer. id is the request's id, or 0 for a
 ; notification, which the server acknowledges with 202 and no message.
 private effect(fs,net,time,process) fn mcp_http_post(arena:Arena,move state:MCPHttp,wire:Arr u8 n,id:i64,deadline:i64) -> MCPHttpReply
+  = mcp_http_exchange(arena,state with {cursor="",resume_id=0},wire,id,deadline,false)
+private fn mcp_http_visible(text:Arr u8 n) -> bool
+  = n>0 && n<=8192 && loop(i=0,ok=true) while ok && i<n next(i+1,str_byte(text,i)>=33 && str_byte(text,i)<=126) yield ok
+; Refresh only the credential. The caller acquires a token for the configured
+; resource using its authorization server and decides when to retry.
+fn mcp_http_bearer(move state:MCPHttp,token:Arr u8 _) -> MCPHttpOpen
+  = if !state.url.secure || !mcp_http_visible(token) then
+      MCPHttpOpen {ok=false,state=state,error=Error {code=22,message="HTTPS and a valid bearer token required",position=0}} else
+    let h=state.headers in let kept=loop(i=0,out=arr(j in 0..0) HttpHeader {name="",value=""}) while i<len(h)
+      next(i+1,check i>=0 && i<len(h) in if str_equal(http_lower(h[i].name),"authorization") then out else push(out,h[i])) yield out in
+    MCPHttpOpen {ok=true,state=state with {headers=push(kept,HttpHeader {name="Authorization",value=concat("Bearer ",token)})},error=no_error()}
+; Resume the last incomplete event stream without repeating the original POST.
+effect(fs,net,time,process) fn mcp_http_resume(arena:Arena,move state:MCPHttp,deadline:i64) -> MCPHttpReply
+  = let id=state.resume_id in if !state.ready || id<1 || !mcp_http_visible(state.cursor) then
+      mcp_http_fail(state,0,22,"No resumable MCP event stream") else mcp_http_exchange(arena,state,"",id,deadline,true)
+private effect(fs,net,time,process) fn mcp_http_exchange(arena:Arena,move state:MCPHttp,wire:Arr u8 _,id:i64,deadline:i64,resume:bool) -> MCPHttpReply
   = let linked=mcp_http_link(arena,state,deadline) in if !linked.ok then mcp_http_fail(linked.state,0,linked.error.code,linked.error.message) else
     match linked.state.link { None => mcp_http_fail(linked.state,0,9,"MCP connection unavailable"),Some(link) =>
-      let reader=mcp_http_start(link,linked.state,"POST",json_compact(wire),deadline,mcp_http_fields(linked.state,true)) in
+      let reader=if resume then mcp_http_start(link,linked.state,"GET","",deadline,
+          push(push(mcp_http_fields(linked.state,false),HttpHeader {name="Accept",value="text/event-stream"}),HttpHeader {name="Last-Event-ID",value=linked.state.cursor}))
+        else mcp_http_start(link,linked.state,"POST",json_compact(wire),deadline,mcp_http_fields(linked.state,true)) in
       if !reader.ok then mcp_http_fail(mcp_http_drop(linked.state),0,reader.error.code,reader.error.message) else
       let status=reader.status in let issued=http_response_header(reader,"mcp-session-id") in
       let state=if issued.ok && len(linked.state.session_id)==0 && len(issued.value)>0 && len(issued.value)<=1024 then linked.state with { session_id=issued.value } else linked.state in
@@ -152,6 +171,7 @@ private effect(fs,net,time,process) fn mcp_http_post(arena:Arena,move state:MCPH
       let kind=http_response_header(reader,"content-type") in let mime=http_lower(str_trim(if kind.ok then kind.value else "")) in
       let events=str_equal(mime,"text/event-stream") || str_starts(mime,"text/event-stream;") in
       let json=str_equal(mime,"application/json") || str_starts(mime,"application/json;") in
+      if resume && !events then mcp_http_fail(mcp_http_drop(state),status,71,"Expected a resumed event stream") else
       let empty=MCPHttpStream { state=state,reader=reader,sse=sse_new(),finished=false,ok=true,result=json_value_null(),rpc_error=json_value_null(),error=no_error() } in
       let done=if events then loop(stream=empty) while stream.ok && !stream.finished && !stream.reader.done next(mcp_http_stream_step(arena,link,stream,id,deadline)) yield stream else
         let read=mcp_http_body(link,reader,deadline) in let whole=empty with { reader=read.reader,ok=read.reader.ok,error=read.reader.error } in
@@ -164,6 +184,7 @@ private effect(fs,net,time,process) fn mcp_http_post(arena:Arena,move state:MCPH
       ; The connection is kept only when the response was read to its end.
       let kept=if done.ok && done.reader.done && http_reader_reusable(done.reader) && now.ok then
           done.state with { link=Some::<MCPHttpLink>(link with { idle_since=now.value }) } else mcp_http_drop(done.state) in
+      let kept=if done.finished then kept with {cursor="",resume_id=0} else kept in
       if !done.ok then mcp_http_fail(kept,status,done.error.code,done.error.message) else
       if id<1 then MCPHttpReply { state=kept,ok=true,status=status,result=json_value_null(),rpc_error=json_value_null(),error=no_error() } else
       if !done.finished then mcp_http_fail(kept,status,if status==202 then 71 else 5,if status==202 then "MCP server accepted the request without answering it" else "MCP response ended without an answer") else

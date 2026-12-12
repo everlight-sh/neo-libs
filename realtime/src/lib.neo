@@ -1,3 +1,4 @@
+import "std:queue"
 import "pkg:websocket" as ws
 import "std:http_client"
 import "std:base64"
@@ -133,3 +134,37 @@ effect(net,time,process) fn realtime_next_io<C>(move live:RealtimeLive<C>,deadli
 ; Starts the closing handshake; keep calling realtime_next_io until closed.
 effect(net,time,process) fn realtime_close_io<C>(move live:RealtimeLive<C>,deadline:i64) -> RealtimeLive<C>
   = if !live.ok then live else let socket=ws::websocket_send_io(live.socket,8,"\x03\xe8",deadline) in live with { socket=socket,ok=socket.ok,error=socket.error }
+
+; One full-duplex PCM stream, fixed-size frames, caller-supplied monotonic
+; milliseconds. Run a tick only when the device and transport can consume
+; one frame each. An interrupted or reconnected stream rejects stale audio.
+sealed type RealtimeAudio = {capture:Queue<Arr u8 _>,play:Queue<Arr u8 _>,frame_bytes:i64,frame_ms:i64,
+  due:i64,generation:i64,played:i64,item:Arr u8 _}
+type RealtimeQueued = {audio:RealtimeAudio,accepted:bool}
+type RealtimeTick = {audio:RealtimeAudio,append:Arr u8 _,play:Arr u8 _,due:bool}
+type RealtimeInterrupt = {audio:RealtimeAudio,cancel:Arr u8 _,truncate:Arr u8 _}
+fn realtime_audio_new(frame_bytes:i64,frame_ms:i64,capacity:i64) -> RealtimeAudio
+  = check frame_bytes>0 && frame_bytes<=16384 && frame_ms>0 && frame_ms<=100 && capacity>0 && capacity<=256 in
+    RealtimeAudio {capture=queue_new::<Arr u8 _>(capacity),play=queue_new::<Arr u8 _>(capacity),frame_bytes=frame_bytes,
+      frame_ms=frame_ms,due=0,generation=1,played=0,item=""}
+fn realtime_capture(move audio:RealtimeAudio,frame:Arr u8 n) -> RealtimeQueued
+  = if n!=audio.frame_bytes then RealtimeQueued {audio=audio,accepted=false} else
+    let q=queue_push(audio.capture,frame) in RealtimeQueued {audio=audio with {capture=q.queue},accepted=q.accepted}
+fn realtime_play(move audio:RealtimeAudio,generation:i64,item:Arr u8 n,frame:Arr u8 m) -> RealtimeQueued
+  = if m!=audio.frame_bytes || n==0 || n>512 || generation!=audio.generation ||
+       len(audio.item)>0 && !str_equal(item,audio.item) && queue_len(audio.play)>0 then RealtimeQueued {audio=audio,accepted=false} else
+    let q=queue_push(audio.play,frame) in
+    RealtimeQueued {audio=audio with {play=q.queue,item=item,played=if str_equal(item,audio.item) then audio.played else 0},accepted=q.accepted}
+fn realtime_tick(move audio:RealtimeAudio,now:i64) -> RealtimeTick
+  = if now<audio.due || now>9223372036854775707 then RealtimeTick {audio=audio,append="",play="",due=false} else
+    let input=queue_take(audio.capture) in let output=queue_take(audio.play) in
+    let append=match input.value {None=>"",Some(frame)=>realtime_audio_append(frame).value} in
+    let play=match output.value {None=>"",Some(frame)=>frame} in
+    RealtimeTick {audio=audio with {capture=input.queue,play=output.queue,due=now+audio.frame_ms,
+      played=audio.played+(if len(play)>0 then audio.frame_ms else 0)},append=append,play=play,due=true}
+fn realtime_interrupt(move audio:RealtimeAudio) -> RealtimeInterrupt
+  = let truncate=if len(audio.item)>0 then realtime_truncate(audio.item,audio.played).value else "" in
+    RealtimeInterrupt {audio=audio with {play=queue_new::<Arr u8 _>(queue_capacity(audio.play)),generation=audio.generation+1,played=0,item=""},
+      cancel=realtime_response_cancel(),truncate=truncate}
+fn realtime_reconnect(move audio:RealtimeAudio) -> RealtimeAudio
+  = let fresh=realtime_audio_new(audio.frame_bytes,audio.frame_ms,queue_capacity(audio.play)) in fresh with {generation=audio.generation+1}

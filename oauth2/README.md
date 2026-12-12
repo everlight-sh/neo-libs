@@ -28,8 +28,10 @@ URLs are never followed. This supports key rotation without a persistent cache,
 but adds a network request per login. The configured issuer becomes the account
 namespace. Tokens have a 30-second skew and one-hour maximum issued age.
 
-There is no discovery, refresh-token storage/rotation, implicit/hybrid/device
-flow, durable JWKS cache or provider-specific account linking.
+Use `oauth_discover` with a configured issuer and verified, redirect-free
+HTTPS callback. Endpoints must share the issuer origin. `oauth_refresh`
+returns a rotated token or retains the existing one when omitted. The host
+owns secure storage. No implicit, hybrid or device flow or durable JWKS cache.
 `tests/oauth2.neo` exercises PKCE, expiry, tampering, binding, code encoding and
 userinfo handling against an independent typed callback fixture. No real provider
 account was used in these checks. `python3 tests/test_jwt.py` also exercises the

@@ -1,0 +1,24 @@
+import "pkg:webrtc" as pc
+import "std:io"
+private effect(fs) fn exact(n:i64)->Arr u8 _
+  = loop(out="") while len(out)<n next(
+      let part=file_read_chunk(0,n-len(out)) in check part.ok && len(part.value)>0 in concat(out,part.value)) yield out
+private effect(fs) fn emit(wire:Arr u8 n)->unit
+  = if n==0 then noop() else let sent=print_out(concat(arr(i in 0..2) u8(if i==0 then n/256 else n%256),wire)) in check sent.ok in noop()
+private type Test = {s:pc::DataChannel,sent:i64,got:i64}
+private effect(fs) fn turn(t:Test)->Test
+  = let h=exact(2) in let data=exact(str_byte(h,0)*256+str_byte(h,1)) in
+    let rx=pc::channel_receive(t.s,data,50) in check rx.state.phase!=4 in let answered=emit(rx.send) in
+    let got=if len(rx.message)==0 then t.got else if rx.text then (check t.got==0 && str_equal(rx.message,"world") in 1) else
+      (check t.got==1 && str_equal(rx.message,"\xff\0") in 2) in
+    if !pc::channel_ready(rx.state) || t.sent!=got || got==2 then Test {s=rx.state,sent=t.sent,got=got} else
+    let tx=pc::channel_send(rx.state,if got==0 then "hello" else "\0\xff",got==0,100) in
+    check tx.accepted && !pc::channel_send(tx.state,"early",true,200).accepted in
+    let sent=emit(tx.send) in Test {s=tx.state,sent=t.sent+1,got=got}
+effect(fs) fn main()->unit
+  = let first=pc::channel_start(123456,4294967294,"neo",0) in
+    check first.accepted && len(pc::channel_tick(first.state,999).send)==0 in
+    let retry=pc::channel_tick(first.state,1000) in check str_equal(first.send,retry.send) in
+    let sent=emit(retry.send) in
+    let done=loop(i=0,t=Test {s=retry.state,sent=0,got=0}) while i<32 && t.got<2 next(i+1,turn(t)) yield t in
+    check done.got==2 in noop()

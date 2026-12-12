@@ -16,7 +16,12 @@ private effect(fs,net,env,time,process) fn exercise(executable:Arr u8 _,script:A
     let reply=mcp::mcp_tools_call(list.state,"add",json_parse("{\"a\":20,\"b\":22}").value,timer.value) in
     check reply.ok in let text=print_out(concat(json_encode(reply.result),"\n")) in
     let null=mcp::mcp_request(reply.state,"ping",json_parse("{}").value,timer.value) in check null.ok && null.result.kind==1 in
-    let failed=mcp::mcp_tools_call(null.state,"missing",json_parse("{}").value,timer.value) in check !failed.ok && failed.rpc_error.kind==6 in noop()
+    let failed=mcp::mcp_tools_call(null.state,"missing",json_parse("{}").value,timer.value) in check !failed.ok && failed.rpc_error.kind==6 in
+    let batch=mcp::mcp_pipeline(failed.state,arr(i in 0..3) mcp::MCPCall {method="reverse",params=json_parse("{}").value},timer.value) in
+    let a=batch.answers in check batch.ok && len(a)==3 in
+    check json_int(a[0].result).value==10 && !a[1].ok && a[1].rpc_error.kind==6 && json_int(a[2].result).value==30 in
+    let dup=mcp::mcp_pipeline(batch.state,arr(i in 0..2) mcp::MCPCall {method="duplicate",params=json_parse("{}").value},timer.value) in
+    check !dup.ok && dup.state.failed in noop()
 effect(fs,net,env,time,process) fn main() -> unit
   = let baseline=live_resources() in let checked=exercise(cli_arg(1).value,cli_arg(2).value) in
     let live=live_resources() in check live==baseline in let out=print_out("MCP OK\n") in noop()

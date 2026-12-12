@@ -1,0 +1,79 @@
+import "std:strings"
+; Active SCTP opener inside an authenticated DTLS association. One reliable
+; ordered DCEP channel on stream zero, one unfragmented message in flight.
+; The DTLS client uses even stream IDs. Both SCTP ports are 5000.
+sealed type DataChannel = {phase:i64,tag:i64,remote:i64,tsn:i64,expect:i64,seq:i64,receive_seq:i64,
+  label:Arr u8 _,pending:Arr u8 _,due:i64,attempts:i64}
+type ChannelStep = {state:DataChannel,send:Arr u8 _,message:Arr u8 _,text:bool,accepted:bool}
+private fn dc_be(x:i64,n:i64)->Arr u8 _
+  = check n>=0 && n<=4 in arr(i in 0..n) u8(bit_and(shift_right(x,8*(n-1-i)),255))
+private fn dc_read(borrow wire:Arr u8 n,at:i64,k:i64)->i64
+  = if at<0 || at+k>n then -1 else loop(i=0,v=0) while i<k next(i+1,256*v+str_byte(wire,at+i)) yield v
+private fn dc_next(i:i64)->i64 = bit_and(i+1,4294967295)
+private fn dc_crc(borrow wire:Arr u8 n)->Arr u8 _
+  = let crc=loop(i=0,v=4294967295) while i<n next(i+1,
+      loop(j=0,c=bit_xor(v,if i>=8 && i<12 then 0 else str_byte(wire,i))) while j<8
+        next(j+1,bit_xor(c/2,if c%2==1 then 2197175160 else 0)) yield c) yield bit_xor(v,4294967295) in
+    arr(i in 0..4) u8(bit_and(shift_right(crc,8*i),255))
+private fn dc_chunk(kind:i64,flags:i64,body:Arr u8 n)->Arr u8 _
+  = let pad=(4-n%4)%4 in check pad>=0 in concat(dc_be(kind,1),dc_be(flags,1),dc_be(n+4,2),body,arr(i in 0..pad) u8(0))
+private fn dc_packet(tag:i64,chunks:Arr u8 _)->Arr u8 _
+  = let wire=concat("\x13\x88\x13\x88",dc_be(tag,4),"\0\0\0\0",chunks) in byte_copy(wire,8,dc_crc(wire))
+private fn dc_idle(s:DataChannel)->ChannelStep = ChannelStep {state=s,send="",message="",text=false,accepted=false}
+private fn dc_flight(s:DataChannel,chunk:Arr u8 _,now:i64)->ChannelStep
+  = let packet=dc_packet(s.remote,chunk) in
+    dc_idle(s with {pending=packet,due=now+1000,attempts=1}) with {send=packet,accepted=true}
+fn channel_start(tag:i64,tsn:i64,label:Arr u8 n,now:i64)->ChannelStep
+  = let s=DataChannel {phase=0,tag=tag,remote=0,tsn=tsn,expect=0,seq=0,receive_seq=0,label=label,pending="",due=0,attempts=0} in
+    if n>128 || !utf8_valid(label) || tag<1 || tag>4294967295 || tsn<0 || tsn>4294967295 then dc_idle(s with {phase=4}) else
+    dc_flight(s,dc_chunk(1,0,concat(dc_be(tag,4),dc_be(65536,4),dc_be(1,2),dc_be(1,2),dc_be(tsn,4))),now)
+fn channel_ready(s:DataChannel)->bool = s.phase==3 && len(s.pending)==0
+fn channel_tick(s:DataChannel,now:i64)->ChannelStep
+  = if len(s.pending)==0 || now<s.due || s.phase==4 then dc_idle(s) else
+    if s.attempts>=6 then dc_idle(s with {phase=4,pending=""}) else
+    dc_idle(s with {attempts=s.attempts+1,due=now+shift_left(1000,s.attempts)}) with {send=s.pending}
+private fn dc_data(s:DataChannel,ppid:i64,payload:Arr u8 _,now:i64)->ChannelStep
+  = let body=concat(dc_be(s.tsn,4),dc_be(0,2),dc_be(s.seq,2),dc_be(ppid,4),payload) in
+    dc_flight(s with {tsn=dc_next(s.tsn),seq=(s.seq+1)%65536},dc_chunk(0,3,body),now)
+fn channel_send(s:DataChannel,bytes:Arr u8 n,text:bool,now:i64)->ChannelStep
+  = if !channel_ready(s) || n<1 || n>1000 || text && !utf8_valid(bytes) then dc_idle(s) else
+    dc_data(s,if text then 51 else 53,bytes,now)
+private fn dc_cookie(borrow body:Arr u8 n)->Arr u8 _
+  = loop(i=16,cookie="") while i+4<=n && len(cookie)==0 next(
+      let k=dc_read(body,i+2,2) in if k<4 then n else i+((k+3)/4)*4,
+      let k=dc_read(body,i+2,2) in if dc_read(body,i,2)==7 && k>4 && k<=1028 && i+k<=n then str_slice(body,i+4,i+k) else "") yield cookie
+private fn dc_ack(s:DataChannel)->Arr u8 _
+  = dc_packet(s.remote,dc_chunk(3,0,concat(dc_be(bit_and(s.expect-1,4294967295),4),dc_be(65536,4),"\0\0\0\0")))
+private fn dc_input(step:ChannelStep,flags:i64,body:Arr u8 n)->ChannelStep
+  = let s=step.state in let tsn=dc_read(body,0,4) in let ppid=dc_read(body,8,4) in
+    if tsn!=s.expect then step with {send=dc_ack(s)} else
+    if n<13 || n>1012 || bit_and(flags,7)!=3 || dc_read(body,4,2)!=0 || dc_read(body,6,2)!=s.receive_seq then
+      dc_idle(s with {phase=4,pending=""}) else
+    let content=str_slice(body,12,n) in
+    ; Pion also sends the four-byte padded form of DATA_CHANNEL_ACK.
+    let ack=s.phase==2 && ppid==50 && (str_equal(content,"\x02") || str_equal(content,"\x02\0\0\0")) in
+    if !ack && (s.phase!=3 || (ppid!=51 && ppid!=53) || ppid==51 && !utf8_valid(content) || len(step.message)>0) then
+      dc_idle(s with {phase=4,pending=""}) else
+    let s=s with {expect=dc_next(s.expect),receive_seq=(s.receive_seq+1)%65536,phase=3} in
+    ChannelStep {state=s,send=dc_ack(s),message=if ack then "" else content,text=ppid==51,accepted=true}
+private fn dc_handle(step:ChannelStep,kind:i64,flags:i64,body:Arr u8 n,now:i64)->ChannelStep
+  = let s=step.state in
+    if kind==6 || kind==7 then dc_idle(s with {phase=4,pending=""}) else
+    if s.phase==0 && kind==2 && n>=20 then
+      (let cookie=dc_cookie(body) in let tag=dc_read(body,0,4) in
+       if len(cookie)==0 || tag==0 || dc_read(body,8,2)<1 || dc_read(body,10,2)<1 then step else
+       dc_flight(s with {phase=1,remote=tag,expect=dc_read(body,12,4)},dc_chunk(10,0,cookie),now)) else
+    if s.phase==1 && kind==11 && n==0 then
+      dc_data(s with {phase=2},50,concat("\x03\0\0\0\0\0\0\0",dc_be(len(s.label),2),"\0\0",s.label),now) else
+    if s.phase<2 || s.phase>=4 then step else
+    if kind==3 && n>=12 && dc_read(body,0,4)==bit_and(s.tsn-1,4294967295) then step with {state=s with {pending="",due=0}} else
+    if kind==4 && n>=4 && n<=1024 && len(step.send)==0 then step with {send=dc_packet(s.remote,dc_chunk(5,0,body))} else
+    if kind==0 && n>=12 then dc_input(step,flags,body) else step
+fn channel_receive(s:DataChannel,wire:Arr u8 n,now:i64)->ChannelStep
+  = if s.phase==4 || n<16 || n>16384 || dc_read(wire,0,2)!=5000 || dc_read(wire,2,2)!=5000 ||
+       dc_read(wire,4,4)!=s.tag || !str_equal(str_slice(wire,8,12),dc_crc(wire)) then dc_idle(s) else
+    loop(i=12,step=dc_idle(s)) while i+4<=n && step.state.phase!=4 next(
+      let size=dc_read(wire,i+2,2) in if size<4 then n+1 else i+4*((size+3)/4),
+      let size=dc_read(wire,i+2,2) in if size<4 || i+size>n then dc_idle(s) else
+        dc_handle(step,str_byte(wire,i),str_byte(wire,i+1),str_slice(wire,i+4,i+size),now))
+      yield if i!=n then dc_idle(s) else step

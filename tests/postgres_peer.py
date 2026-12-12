@@ -1,7 +1,7 @@
 """Independent wire peer: SCRAM proof, parameter separation, framing and recovery."""
 import base64,hashlib,hmac,json,socket,struct,subprocess,threading
 from pathlib import Path
-from support import NEO
+from support import compile, RUNNER
 ROOT=Path(__file__).resolve().parents[1]
 def exact(connection,size):
     result=b''
@@ -38,7 +38,7 @@ def peer(connection,invalid):
     if invalid:
         assert connection.recv(1)==b'';return
     connection.sendall(frame(b'R',struct.pack('>I',0))+frame(b'S',b'client_encoding\0UTF8\0')+frame(b'Z',b'I'))
-    for round_ in range(3):
+    for round_ in range(4):
         messages=[message(connection) for _ in range(5)]
         assert [kind for kind,_ in messages]==[b'P',b'B',b'D',b'E',b'S']
         parse=messages[0][1];bind=messages[1][1]
@@ -49,24 +49,36 @@ def peer(connection,invalid):
         elif round_==1:
             assert b'select 1/0' in parse
             connection.sendall(frame(b'1',b'')+frame(b'2',b'')+frame(b'E',b'SERROR\0C22012\0Mdivision by zero\0\0')+frame(b'Z',b'I'));continue
-        else:columns=[b'value'];values=[b'42']
+        else:
+            if round_==3:
+                assert b'$1::bytea' in parse
+                assert bind==b'\0\0'+struct.pack('>HHHI',1,1,2,3)+b'a\0b'+struct.pack('>iH',-1,0)
+            columns=[b'value'];values=[b'42']
         descriptor=struct.pack('>h',len(columns))+b''.join(name+b'\0'+struct.pack('>IhIhih',0,0,25,-1,-1,0) for name in columns)
         row=struct.pack('>h',len(values))+b''.join(struct.pack('>i',-1) if value is None else struct.pack('>I',len(value))+value for value in values)
         wire=frame(b'1',b'')+frame(b'2',b'')+frame(b'T',descriptor)+frame(b'D',row)+frame(b'C',b'SELECT 1\0')+frame(b'Z',b'I')
         for at in range(0,len(wire),7):connection.sendall(wire[at:at+7])
 
+    spec=struct.pack('>BHH',0,1,0)
+    done=frame(b'C',b'COPY 2\0')+frame(b'Z',b'I')
+    assert message(connection)==(b'Q',b'COPY demo FROM STDIN\0')
+    connection.sendall(frame(b'G',spec))
+    assert message(connection)==(b'd',b'one\ntwo\n')
+    assert message(connection)==(b'c',b'')
+    connection.sendall(done)
+    assert message(connection)==(b'Q',b'COPY demo TO STDOUT\0')
+    connection.sendall(frame(b'H',spec)+frame(b'd',b'one\n')+frame(b'd',b'two\n')+frame(b'c',b'')+done)
+    assert message(connection)==(b'Q',b'COPY missing TO STDOUT\0')
+    connection.sendall(frame(b'E',b'SERROR\0Mmissing table\0\0')+frame(b'Z',b'I'))
+    assert message(connection)==(b'Q',b'COPY demo TO STDOUT\0')
+    connection.sendall(frame(b'H',spec)+frame(b'd',b'one\n'))
+
 def main():
-    binary=Path('/private/tmp/neokit-postgres-peer')
-    compiled=subprocess.run([NEO,'build',str(ROOT/'tests/postgres_live.neo'),'-o',str(binary)],capture_output=True,text=True)
-    if compiled.returncode:
-        try:
-            report=json.loads(compiled.stdout);print(report.get('errors'));print([o for o in report.get('obligations',[]) if o['status'] not in ('checked','proven')])
-        except ValueError:print(compiled.stdout[-3000:],compiled.stderr)
-        raise SystemExit(1)
+    binary=compile('tests/postgres_live.neo','postgres-peer')
     for invalid in (False,True):
         errors=[]
         with socket.socket() as listener:
-            listener.bind(('127.0.0.1',0));listener.listen();port=listener.getsockname()[1]
+            listener.bind(('127.0.0.1',0));listener.listen();listener.settimeout(12);port=listener.getsockname()[1]
             def server():
                 try:
                     connection,_=listener.accept()
@@ -74,7 +86,7 @@ def main():
                         connection.settimeout(10);peer(connection,invalid)
                 except Exception as error:errors.append(error)
             thread=threading.Thread(target=server);thread.start()
-            result=subprocess.run([str(binary),str(port),str(int(invalid))],capture_output=True,text=True,timeout=15)
+            result=subprocess.run(RUNNER+[str(binary),str(port),str(int(invalid))],capture_output=True,text=True,timeout=15)
             thread.join(12)
             assert result.returncode==0,(result.stdout,result.stderr,errors)
             assert not thread.is_alive() and not errors,errors
