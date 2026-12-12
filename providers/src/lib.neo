@@ -179,11 +179,11 @@ private fn provider_calls_ready(calls:Vec<ProviderCall>,move out:Vec<ProviderEve
 ; Limits: 64 blocks, 32 tool calls, 1 MiB of input per call, 1 MiB of text and
 ; thinking together. Citations deltas are not kept.
 private type MessageBlock = { index:i64,kind:i64,parts:Arr Arr u8 _ _,text:Arr u8 _,signature:Arr u8 _,start:Json,open:bool }
-sealed type Messages = { top:JsonFieldDecoder,delta:JsonFieldDecoder,id:Arr u8 _,blocks:Vec<MessageBlock>,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,stop:Arr u8 _,terminal:bool,failed:bool }
+sealed type Messages = { quick:Arr JsonFieldDecoder _,id:Arr u8 _,blocks:Vec<MessageBlock>,calls:Vec<ProviderCall>,items:Vec<Json>,text_bytes:i64,stop:Arr u8 _,terminal:bool,failed:bool }
 type MessagesFeed = { state:Messages,events:Vec<ProviderEvent>,ok:bool,error:Error }
 fn messages_new() -> Messages
-  = Messages { top=json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "index" else "delta"),
-      delta=json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "text" else "thinking"),id="",blocks=vec_empty::<MessageBlock>(),calls=vec_empty::<ProviderCall>(),items=vec_empty::<Json>(),text_bytes=0,stop="",terminal=false,failed=false }
+  = Messages { quick=arr(k in 0..2) if k==0 then json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "index" else "delta") else
+      json_field_decoder(arr(i in 0..3) if i==0 then "type" else if i==1 then "text" else "thinking"),id="",blocks=vec_empty::<MessageBlock>(),calls=vec_empty::<ProviderCall>(),items=vec_empty::<Json>(),text_bytes=0,stop="",terminal=false,failed=false }
 ; "end_turn", "tool_use", "max_tokens", "refusal", ...; empty until the message says.
 fn messages_stop_reason(borrow state:Messages) -> Arr u8 _ = str_slice(state.stop,0,len(state.stop))
 private fn messages_error(move state:Messages,code:i64,message:Arr u8 _) -> MessagesFeed
@@ -253,14 +253,16 @@ private fn messages_stopped(move state:Messages,doc:Json) -> MessagesFeed
       let item=if block.kind==1 then json_parse(concat("{\"type\":\"text\",\"text\":",json_quote(content),"}")).value else
         if block.kind==3 then json_parse(concat("{\"type\":\"thinking\",\"thinking\":",json_quote(content),",\"signature\":",json_quote(block.signature),"}")).value else block.start in
       messages_one(closed with { items=vec_push(closed.items,item) },"item_done","",empty,item) }
+private fn messages_quick(borrow state:Messages,k:i64) -> JsonFieldDecoder
+  = let quick=state.quick in if k>=0 && k<len(quick) then quick[k] else json_field_decoder(arr(i in 0..0) "")
 fn messages_event(move state:Messages,event:SSEEvent) -> MessagesFeed
   = if state.failed then messages_error(state,9,"provider stream already failed") else
     if state.terminal then messages_error(state,71,"event after the end of the message") else
     ; The common text and thinking deltas need only three fields at each level.
     ; Unknown events and the less frequent tool/signature paths keep the full decoder.
-    let top=json_decode_object(event.data,state.top) in let event_type=json_field_text(top,0) in
+    let top=json_decode_object(event.data,messages_quick(state,0)) in let event_type=json_field_text(top,0) in
     if len(state.id)>0 && top.ok && event_type.ok && str_equal(event_type.value,"content_block_delta") then
-      (let view=json_field_view(top,2) in let fields=json_decode_object(view.raw,state.delta) in
+      (let view=json_field_view(top,2) in let fields=json_decode_object(view.raw,messages_quick(state,1)) in
        let kind=json_field_text(fields,0) in let index=json_field_int(top,1) in
        if !fields.ok || !kind.ok || !index.ok then messages_full(state,event) else
        let at=messages_block_at(state.blocks,index.value) in
@@ -369,25 +371,33 @@ private fn chat_done(move state:Chat) -> ChatFeed
     ChatFeed { state=state with { calls=if cut then state.calls else checked,terminal=true },ok=true,error=no_error(),
       events=vec_push(ready,ProviderEvent { kind="completed",text=state.finish,call=provider_empty_call(),value=json_value_null() }) }
 fn chat_event(move state:Chat,event:SSEEvent) -> ChatFeed
-  = if state.failed then chat_error(state,9,"provider stream already failed") else
-    if state.terminal then chat_error(state,71,"event after the end of the stream") else
-    if len(event.data)<32 && str_equal(str_trim(event.data),"[DONE]") then chat_done(state) else
+  = chat_append(state,event,vec_empty::<ProviderEvent>())
+; A read can produce many chat events. Append the common deltas directly
+; and preserve prior events even if a later chunk fails validation.
+private fn chat_merge(move prior:Vec<ProviderEvent>,move next_feed:ChatFeed) -> ChatFeed
+  = next_feed with { events=provider_http_merge(prior,next_feed.events) }
+private fn chat_append(move state:Chat,event:SSEEvent,move prior:Vec<ProviderEvent>) -> ChatFeed
+  = if state.failed then chat_merge(prior,chat_error(state,9,"provider stream already failed")) else
+    if state.terminal then chat_merge(prior,chat_error(state,71,"event after the end of the stream")) else
+    if len(event.data)<32 && str_equal(str_trim(event.data),"[DONE]") then chat_merge(prior,chat_done(state)) else
     ; After the first chunk, one without an error or tool calls (most of a stream) is read with the prepared members alone.
     let d_top=chat_quick(state,0) in let d_choice=chat_quick(state,1) in let d_delta=chat_quick(state,2) in
     let top=json_decode_object(event.data,d_top) in let choices=json_field_view(top,1) in
     let first=if choices.kind==5 then json_decode_next(json_decode_array(choices.raw,d_choice),d_choice) else json_decode_array("",d_choice) in
     let delta_view=json_field_view(first,0) in let delta=if delta_view.kind==6 then json_decode_object(delta_view.raw,d_delta) else json_decode_object("",d_delta) in
     if len(state.id)>0 && top.ok && !json_field_has(top,0) && (choices.kind!=5 || first.ok) && !json_field_has(delta,2) then
-      (if choices.kind!=5 || !first.present then ChatFeed { state=state,ok=true,error=no_error(),events=vec_empty::<ProviderEvent>() } else
+      (if choices.kind!=5 || !first.present then ChatFeed { state=state,ok=true,error=no_error(),events=prior } else
        let thought=json_field_text(delta,0) in let content=json_field_text(delta,1) in let reason=json_field_text(first,1) in
        let thinking=if thought.ok then len(thought.value) else 0 in let said=if content.ok then len(content.value) else 0 in
-       if thinking+said==0 && !(reason.ok && len(reason.value)>0) then ChatFeed { state=state,ok=true,error=no_error(),events=vec_empty::<ProviderEvent>() } else
-       if state.text_bytes+thinking+said>1048576 then chat_error(state,27,"excessive provider text") else
-       let one=if thinking>0 then vec_push(vec_empty::<ProviderEvent>(),ProviderEvent { kind="thinking",text=thought.value,call=provider_empty_call(),value=json_value_null() }) else vec_empty::<ProviderEvent>() in
+       if thinking+said==0 && !(reason.ok && len(reason.value)>0) then ChatFeed { state=state,ok=true,error=no_error(),events=prior } else
+       if state.text_bytes+thinking+said>1048576 then chat_merge(prior,chat_error(state,27,"excessive provider text")) else
+       let one=if thinking>0 then vec_push(prior,ProviderEvent { kind="thinking",text=thought.value,call=provider_empty_call(),value=json_value_null() }) else prior in
        let both=if said>0 then vec_push(one,ProviderEvent { kind="text",text=content.value,call=provider_empty_call(),value=json_value_null() }) else one in
        ChatFeed { state=state with { text_bytes=state.text_bytes+thinking+said,text=if said>0 then concat(state.text,content.value) else state.text,
          finish=if reason.ok && len(reason.value)>0 then reason.value else state.finish },ok=true,error=no_error(),events=both }) else
-    let parsed=json_parse(event.data) in let doc=parsed.value in
+    chat_merge(prior,chat_full_event(state,event))
+private fn chat_full_event(move state:Chat,event:SSEEvent) -> ChatFeed
+  = let parsed=json_parse(event.data) in let doc=parsed.value in
     if !parsed.ok || doc.kind!=6 then chat_error(state,71,"invalid provider event") else
     if provider_member(doc,"error").kind==6 then chat_error(state,5,"provider error") else
     let id=provider_text(doc,"id") in
@@ -455,12 +465,12 @@ effect(net,time,process) fn provider_http_start_keepalive<C>(io:HttpIO<C>,provid
 effect(net,time,process) fn provider_http_finish<C>(move state:ProviderHTTP<C>,deadline:i64) -> ProviderHTTP<C>
   = if !state.done then state else let io=state.io in state with { reader=provider_drain(io,state.reader,deadline) }
 fn provider_http_reusable<C>(borrow state:ProviderHTTP<C>) -> bool = state.done && http_reader_reusable(state.reader)
-private fn provider_http_merge(move out:Vec<ProviderEvent>,more:Vec<ProviderEvent>) -> Vec<ProviderEvent>
-  = loop(j=0,out=out) while j<vec_len(more) next(j+1,match vec_get(more,j) { None => out,Some(e) => vec_push(out,e) }) yield out
+private fn provider_http_merge(move out:Vec<ProviderEvent>,move more:Vec<ProviderEvent>) -> Vec<ProviderEvent>
+  = if vec_len(out)==0 then more else loop(j=0,out=out) while j<vec_len(more) next(j+1,match vec_get(more,j) { None => out,Some(e) => vec_push(out,e) }) yield out
 private fn provider_http_event<C>(move state:ProviderHTTP<C>,event:SSEEvent) -> ProviderHTTP<C>
   = if state.provider==1 then let fed=responses_event(state.responses,event) in state with { responses=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error } else
     if state.provider==2 then let fed=messages_event(state.messages,event) in state with { messages=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error } else
-      let fed=chat_event(state.chat,event) in state with { chat=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error }
+      let fed=chat_append(state.chat,event,state.events) in state with { chat=fed.state,events=fed.events,ok=fed.ok,error=fed.error }
 private fn provider_http_terminal<C>(borrow state:ProviderHTTP<C>) -> bool
   = if state.provider==1 then state.responses.terminal else if state.provider==2 then state.messages.terminal else state.chat.terminal
 effect(net,time,process) fn provider_http_read<C>(move state:ProviderHTTP<C>,deadline:i64) -> ProviderHTTP<C>
@@ -494,7 +504,7 @@ private fn h2_error(move state:ProviderH2,code:i64,message:Arr u8 _) -> Provider
 private fn h2_provider_event(move state:ProviderH2,event:SSEEvent) -> ProviderH2
   = if state.provider==1 then let fed=responses_event(state.responses,event) in state with { responses=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error } else
     if state.provider==2 then let fed=messages_event(state.messages,event) in state with { messages=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error } else
-      let fed=chat_event(state.chat,event) in state with { chat=fed.state,events=provider_http_merge(state.events,fed.events),ok=fed.ok,error=fed.error }
+      let fed=chat_append(state.chat,event,state.events) in state with { chat=fed.state,events=fed.events,ok=fed.ok,error=fed.error }
 private fn h2_valid_mime(borrow headers:Arr HttpHeader n) -> bool
   = loop(i=0,ok=true) while ok && i<n next(i+1,check i>=0 && i<n in
       if !str_equal(headers[i].name,"content-type") then true else

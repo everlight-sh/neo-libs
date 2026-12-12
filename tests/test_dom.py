@@ -97,6 +97,12 @@ class DOMTests(unittest.TestCase):
         self.assertEqual(tree.count('"A"'),1)
         self.assertEqual(self.dump(a+'<option disabled>A<optgroup><option>B').count('"B"'),2)
         self.assertEqual(self.dump(a.replace('select>', 'select multiple>')+'<option>A').count('"A"'),1)
+    def test_selected_content_multiple_controls(self):
+        button='<button><SeLeCtEdCoNtEnT></button>'
+        tree=self.dump('<p>Before</p><select>'+button+'<option>A</select><select>'+button+'<option>B</select>')
+        self.assertEqual(tree.count('"Before"'),1)
+        self.assertEqual(tree.count('"A"'),2)
+        self.assertEqual(tree.count('"B"'),2)
     def test_fragment(self):self.assertEqual(self.dump('<td>a<td>b','tr'),'| <td>\n|   "a"\n| <td>\n|   "b"\n')
     @unittest.skipUnless(bs4,'needs beautifulsoup4, soupsieve and html5lib as an oracle')
     def test_selectors_against_soupsieve(self):

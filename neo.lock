@@ -18,7 +18,7 @@
       },
       "name": "neo-dom",
       "path": "dom",
-      "sha256": "d3f8f8e35ac6b005052532991af5423eddc107cac41dbab5028d253878e2598a",
+      "sha256": "d9bd3268e60886a6ed880699fa806fbc7f73a16b16b0ebdf41dfbecd006577df",
       "version": "0.1.0"
     },
     "neo-html@0.1.0": {
@@ -168,7 +168,7 @@
       "dependency_paths": {},
       "name": "neo-providers",
       "path": "providers",
-      "sha256": "3ecde24708d30ea7ad55ae5d1ed1c13c5ae89b0d39d33e765f152343f6332f73",
+      "sha256": "5a19527374fda2df85752b761b18b457fa4a6d26840dd877ff749b7051efe83f",
       "version": "0.1.0"
     },
     "neo-realtime@0.1.0": {
