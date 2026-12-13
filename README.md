@@ -53,7 +53,7 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | [`sqlite`](sqlite/README.md) | Table and rowid reads, whole-file writes, cooperative transactions and captured WAL snapshot reads | No SQL engine, indexed writes, incremental updates, live WAL or native SQLite writer coordination |
 | [`jwt`](jwt/README.md) | Native RS256/JWKS signature and OIDC code-flow ID-token validation | RSA 2048–4096/e65537 only; no signing, discovery or encrypted JWT |
 | [`oauth2`](oauth2/README.md) | Authorization code, PKCE S256, bound state, OIDC ID token and userinfo, same-origin discovery and token refresh | Caller owns trusted HTTPS transport, credential storage and provider integration |
-| `audio` | PCM16 and G.711 μ-law/A-law, G.722 at 64 kbit/s (bit-exact with a Go reference), resampling between 8, 16, 24 and 48 kHz, frame voice detection, duration/rate and voiced-sample checks, fixed mono Opus SILK and MP3 | Only the profiles in [the codec notes](docs/NEXT.md) |
+| `audio` | PCM16 and G.711 μ-law/A-law, G.722 at 64 kbit/s (bit-exact with a Go reference), resampling between 8, 16, 24 and 48 kHz, frame voice detection, duration/rate and voiced-sample checks, fixed mono Opus SILK and [streaming MP3](docs/MP3.md) with mono, stereo, CBR and VBR | Only the profiles in [the codec notes](docs/NEXT.md) |
 | `rtp` | RTP framing, a bounded reorder/loss policy checked against traces recorded from a Go reference implementation, and telephone events (RFC 4733 DTMF) | One source per queue; authenticate before admitting packets |
 | `opus-packet` | RFC 6716 TOC/frame packing validation and sample counts | Framing only |
 | [`opus`](opus/README.md) | Single-stream fixed-point SILK, hybrid and CELT encoding and decoding, mono/stereo, PLC, FEC and DTX | PCM16 at five supported rates. No container, surround or DRED |
@@ -72,7 +72,7 @@ See [API/profile notes](docs/API.md) and the [readiness matrix](docs/readiness.j
 
 ## Using a package
 
-With Neo 0.2.24, select a package from the v0.8.0 snapshot in your
+With Neo 0.2.25, select a package from the v0.9.0 snapshot in your
 application’s `neo.toml`. The tag identifies the collection. Each package
 has its own version.
 
@@ -82,7 +82,7 @@ name="my-app"
 version="0.1.0"
 entry="src/main.neo"
 [dependencies]
-websocket={registry="https://github.com/everlight-sh/neo-libs.git",tag="v0.8.0",version="0.1.0"}
+websocket={registry="https://github.com/everlight-sh/neo-libs.git",tag="v0.9.0",version="0.1.0"}
 ```
 
 Run `neo pkg fetch` to download the snapshot, then `neo pkg lock` and
@@ -120,7 +120,7 @@ are experimental and have not had an independent security audit.
 
 ## Build and test
 
-Run from this directory using Neo 0.2.24.
+Run from this directory using Neo 0.2.25.
 It includes the record ownership correction needed for the WebRTC tests.
 The released v0.4.0 source remains available for Neo 0.2.21.
 
@@ -141,7 +141,7 @@ Some tests need optional inputs and are skipped without them:
   checkout) and `TREE_CONSTRUCTION_TESTS` (the web-platform-tests
   `html/syntax/parsing/resources` directory). The selector checks need
   beautifulsoup4, soupsieve and html5lib.
-- The Opus comparisons use libopus and the MP3 comparison uses FFmpeg.
+- The Opus comparisons use libopus and the MP3 comparisons use FFmpeg and LAME.
 - Set `ICE_PEER`, `SIP_PEER`, `TURN_PEER` and `NEO_CHANNEL_PEER` to the
   corresponding Go peer executables built under `tests/peers/`.
 - Redis integration uses a temporary loopback instance of redis-server or valkey-server.

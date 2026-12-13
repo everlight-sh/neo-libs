@@ -1,0 +1,31 @@
+import "pkg:audio" as a
+import "std:strings"
+import "std:io"
+import "std:process"
+
+; Raw streaming CLI. A short read is not EOF. Diagnostics never go to stdout.
+private effect(fs,process) fn emit(ok:bool,borrow bytes:Arr u8 _,error:Error)->bool
+  = if ok then (let sent=print_out(bytes) in sent.ok) else
+    let printed=file_write(2,concat(error.message," at frame ",int_text(error.position),"\n")) in
+    let stopped=process_exit(1) in false
+private effect(fs,process) fn decode(chunk:i64)->bool
+  = loop(st=a::mp3_decoder()) while !st.done next(
+      let b=file_read_chunk(0,chunk) in check b.ok in
+      let r=a::mp3_decode_feed(st,b.value,len(b.value)==0) in
+      let wrote=emit(r.ok,r.pcm,r.error) in check wrote in r.decoder) yield st.frames>0
+private effect(fs,process) fn encode(chunk:i64,move enc:a::MP3Encoder)->bool
+  = loop(st=enc) while !st.done next(
+      let b=file_read_chunk(0,chunk) in check b.ok in
+      let r=a::mp3_encode_feed(st,b.value,len(b.value)==0) in
+      let wrote=emit(r.ok,r.wire,r.error) in check wrote in r.encoder) yield st.frames>0
+private effect(env) fn arg(i:i64)->i64 = int_parse(cli_arg(i).value).value
+effect(fs,env,process) fn main()->unit
+  = let chunk=arg(2) in check chunk>=1 && chunk<=65536 in
+    let done=if str_equal(cli_arg(1).value,"read") then (
+      let data=file_read(0,2097152) in check data.ok in let r=a::mp3_decode(data.value) in
+      emit(r.ok,r.pcm,r.error)) else
+      if str_equal(cli_arg(1).value,"file") then (
+      let data=file_read(0,1048576) in check data.ok in
+      let r=a::mp3_encode(data.value,arg(3),arg(4),arg(5),arg(6)!=0) in emit(r.ok,r.value,r.error)) else
+      if str_equal(cli_arg(1).value,"dec") then decode(chunk) else
+      encode(chunk,a::mp3_encoder(arg(3),arg(4),arg(5),arg(6)!=0)) in check done in noop()

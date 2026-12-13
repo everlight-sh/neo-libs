@@ -6,7 +6,7 @@
       "dependency_paths": {},
       "name": "neo-audio",
       "path": "../audio",
-      "sha256": "72a7def61b5a49b73a48616ba7863ab7fd095a1fb402703ceebc1051adff07a1",
+      "sha256": "5c980a23c46f62c4ef09998bc4361d80433490fdc4e654fc13116750d8a9ee50",
       "version": "0.1.0"
     },
     "neo-ice@0.1.0": {

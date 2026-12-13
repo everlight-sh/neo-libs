@@ -17,7 +17,9 @@ External decoders run only in the tests.
   trades bitrate for simplicity. Its decoder accepts the encoder's canonical
   packets only. Arbitrary voice-service Opus, CELT, FEC and PLC are outside
   the profile. See [the libopus comparison](../tests/test_opus_nb.py).
-- `mp3_encode_mono48` takes 1–128 blocks of 1,152 mono samples at 48 kHz.
+- [MP3 encoding and decoding](MP3.md) support mono and stereo at nine
+  sample rates with CBR and VBR, including incremental reads and writes.
+- The legacy `mp3_encode_mono48` takes 1–128 blocks of 1,152 mono samples at 48 kHz.
   It adds one padding frame at each end. `mp3_decode_mono48` preserves
   those frames. This MPEG-1 Layer III subset uses 160 kb/s, long windows,
   16 subbands and no bit reservoir or tags. It cannot play arbitrary MP3

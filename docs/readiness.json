@@ -202,12 +202,13 @@
     {
       "id": "mp3-codec",
       "status": "partial",
-      "profile": "MPEG-1 Layer III fixed mono 48 kHz, 160 kb/s. No general file decode",
+      "profile": "MPEG-1/2/2.5 Layer III streaming mono/stereo CBR and VBR. Long-window independent-channel encoder. No free-format or damaged-stream recovery",
       "sources": [
         "audio/src/mp3.neo"
       ],
       "tests": [
-        "tests/test_mp3.py"
+        "tests/test_mp3.py",
+        "tests/test_mp3_stream.py"
       ]
     }
   ]
