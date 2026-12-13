@@ -4,14 +4,14 @@ Median verified round trips per second on apteva-test, a Linux x86-64 VM with tw
 
 | Clients | Payload | Neo | Go | Rust | Zig |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 64 B | 36,134 | 34,998 | **39,508** | 39,385 |
-| 1 | 4 KiB | 26,086 | 26,336 | 31,535 | **31,804** |
-| 16 | 64 B | **121,551** | 117,009 | 99,186 | 81,032 |
-| 16 | 4 KiB | 64,845 | **68,647** | 65,610 | 67,683 |
+| 1 | 64 B | 38,856 | 35,692 | 39,576 | **39,784** |
+| 1 | 4 KiB | 31,430 | 26,808 | 33,584 | **33,611** |
+| 16 | 64 B | **128,453** | 123,627 | 105,245 | 103,287 |
+| 16 | 4 KiB | **69,577** | 65,199 | 63,881 | 54,558 |
 
-The Neo hub leads one case. The largest shortfall is 18.0% relative to Zig with one client sending 4 KiB. Close medians can change order on a shared VM. These results apply to the selected library, buffering and concurrency strategy in each server.
+The Neo hub leads both 16-client cases. With one client, it trails Zig by 2.3% at 64 B and 6.5% at 4 KiB. Close medians can change order on a shared VM. These results apply to the selected library, buffering and concurrency strategy in each server.
 
-- Neo 0.2.22 with the neo-libs WebSocket hub and one reactor
+- Neo 0.2.25 with the neo-libs WebSocket hub and one reactor
 - Go 1.25.14 with Gorilla WebSocket 1.5.3 and a goroutine per connection
 - Rust 1.99.1 with tungstenite 0.28 and a thread per connection
 - Zig 0.17.0 with std.http.WebSocket and concurrent Io tasks

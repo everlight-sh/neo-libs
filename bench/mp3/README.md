@@ -1,6 +1,6 @@
 # MP3 performance on apteva-test
 
-December 13, 2026 · Linux x86-64 · AMD EPYC Genoa · Neo 0.2.24 · Go 1.25.14
+December 13, 2026 · Linux x86-64 · AMD EPYC Genoa · Neo 0.2.25 · Go 1.25.14
 
 Median CPU milliseconds for a six-second input. Lower is faster. Each
 program ran on CPU 0 with one warm-up and nine measured trials shuffled
@@ -9,10 +9,10 @@ wall time, process CPU, peak memory, output hashes and quality checks.
 
 | Input | Neo encode | Go + LAME | Neo decode | go-mp3 | Go + mpg123 |
 |---|---:|---:|---:|---:|---:|
-| 48 kHz stereo 128 kb/s | 35.88 | 79.52 | 37.82 | 81.82 | 7.66 |
-| 44.1 kHz stereo 192 kb/s | 39.95 | 71.84 | 37.36 | 85.17 | 9.05 |
-| 48 kHz mono 64 kb/s | 17.82 | 40.15 | 19.06 | 42.68 | 5.24 |
-| 44.1 kHz stereo VBR | 34.15 | 48.49 | 36.50 | 78.49 | 7.64 |
+| 48 kHz stereo 128 kb/s | 35.20 | 79.08 | 13.23 | 78.76 | 7.42 |
+| 44.1 kHz stereo 192 kb/s | 39.53 | 74.02 | 13.62 | 81.38 | 8.40 |
+| 48 kHz mono 64 kb/s | 17.73 | 40.14 | 7.37 | 41.33 | 5.04 |
+| 44.1 kHz stereo VBR | 34.00 | 49.16 | 13.36 | 82.87 | 7.88 |
 
 Go used purego v0.11.1 with the system LAME 3.100 shared library for
 encoding. The pure-Go decoder was go-mp3 v0.3.4. The last column used
@@ -21,9 +21,9 @@ with zero undefined symbols. Native mpg123 was the fastest decoder in
 every case.
 
 Median peak RSS measured separately with GNU time across five runs per
-case ranged from 688 to 704 KiB for Neo encoding and 1,416 to 1,800 KiB
-for Neo decoding. Go with LAME used 6,732 to 6,780 KiB. The go-mp3 process
-used 8,880 to 10,416 KiB and Go with mpg123 used 6,356 to 6,508 KiB. Linux
+case ranged from 688 to 720 KiB for Neo encoding and 1,436 to 1,820 KiB
+for Neo decoding. Go with LAME used 6,632 to 6,872 KiB. The go-mp3 process
+used 10,288 to 10,392 KiB and Go with mpg123 used 6,312 to 6,508 KiB. Linux
 high-water marks are coarse at these sizes and include runtime overhead.
 
 ## Workload and quality
@@ -53,7 +53,7 @@ choices and Neo produced 1.39% more bytes in that case.
 
 ## Reproduction
 
-Use an idle Linux x86-64 host with CPU 0 available, Neo 0.2.24, Go,
+Use an idle Linux x86-64 host with CPU 0 available, Neo 0.2.25, Go,
 Python 3, GNU time, libmp3lame.so.0 and libmpg123.so.0. FFmpeg is needed
 for the separate matrix check. From the neo-libs root run the following
 in a shell. The harness writes generated files in a fresh scratch directory.
