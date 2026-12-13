@@ -6,7 +6,7 @@
       "dependency_paths": {},
       "name": "neo-audio",
       "path": "audio",
-      "sha256": "5c980a23c46f62c4ef09998bc4361d80433490fdc4e654fc13116750d8a9ee50",
+      "sha256": "fd7119b68b0a34636041e56f1611cf64ab859ba082a41288a8f27a3474f7af05",
       "version": "0.1.0"
     },
     "neo-dom@0.1.0": {
@@ -300,7 +300,7 @@
       "dependency_paths": {},
       "name": "neo-websocket",
       "path": "websocket",
-      "sha256": "331e9ca025925b92e4e7d5e6352ba3948741f66ee3143399451baa111c6a45e4",
+      "sha256": "f5573f7d1b5998ab1cfca6a0f7f9926104de26c38cae2751f5196363f153a425",
       "version": "0.1.0"
     }
   },

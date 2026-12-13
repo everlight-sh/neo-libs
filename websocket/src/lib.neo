@@ -26,6 +26,25 @@ fn websocket_deflate_new(server:bool,limit:i64) -> WebSocket
 fn websocket_deflate_offer() -> Arr u8 _
   = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
 fn websocket_frame(bytes:Arr u8 n,server:bool,limit:i64) -> WSFrame = ws_frame(bytes,server,limit,false)
+; Repeat the four key bytes across each little-endian word. The final
+; one to seven bytes use the same phase because eight is a multiple of four.
+private fn ws_unmask(borrow bytes:Arr u8 n,start:i64,count:i64)->Arr u8 _
+  = check count>=0 && start>=4 && start+count<=n in
+    let key=byte_read_le(bytes,start-4,4) in let mask=bit_or(key,shift_left(key,32)) in
+    let whole=count-count%8 in
+    let bulk=count-count%32 in
+    let words=loop(i=0,buf=arr(j in 0..count) u8(0)) while i<bulk next(i+32,
+      byte_write_le(byte_write_le(byte_write_le(byte_write_le(buf,
+        i+0,bit_xor(byte_read_le(bytes,start+i+0,8),mask),8),
+        i+8,bit_xor(byte_read_le(bytes,start+i+8,8),mask),8),
+        i+16,bit_xor(byte_read_le(bytes,start+i+16,8),mask),8),
+        i+24,bit_xor(byte_read_le(bytes,start+i+24,8),mask),8)) yield buf in
+    let out=loop(i=bulk,buf=words) while i<whole next(i+8,
+      byte_write_le(buf,i,bit_xor(byte_read_le(bytes,start+i,8),mask),8)) yield buf in
+    loop(i=whole,tail=out) while i<count next(i+1,
+      check i>=0 && i<len(tail) in
+      set(tail,i,u8(bit_xor(str_byte(bytes,start+i),str_byte(bytes,start-4+i%4))))) yield tail
+
 private fn ws_frame(bytes:Arr u8 n,server:bool,limit:i64,deflate:bool) -> WSFrame
   = let empty=WSFrame { ok=true,complete=false,fin=false,opcode=0,payload="",used=0 } in
     if n<2 then empty else
@@ -37,7 +56,7 @@ private fn ws_frame(bytes:Arr u8 n,server:bool,limit:i64,deflate:bool) -> WSFram
     if count>limit || small==126 && count<126 || small==127 && count<65536 then empty with { ok=false } else
     let start=prefix+(if masked then 4 else 0) in
     if n<start+count then empty else
-    check count>=0 && count<=16777216 in let payload=arr(i in 0..count) u8(bit_xor(str_byte(bytes,start+i),if masked then str_byte(bytes,prefix+i%4) else 0)) in
+    check count>=0 && count<=16777216 in let payload=if masked then ws_unmask(bytes,start,count) else str_slice(bytes,start,start+count) in
     if code==8 && !ws_close_valid(payload) then empty with { ok=false } else
       WSFrame { ok=true,complete=true,fin=first>=128,opcode=code,payload=payload,used=start+count }
 private fn ws_consume(move feed:WSFeed,frame:WSFrame) -> WSFeed
@@ -48,7 +67,7 @@ private fn ws_consume(move feed:WSFeed,frame:WSFrame) -> WSFeed
     if frame.opcode==0 && s.opcode==0 || frame.opcode!=0 && s.opcode!=0 then WSFeed { state=s with { failed=true },events=feed.events,ok=false } else
     let opcode=if frame.opcode==0 then s.opcode else frame.opcode in
     let compressed=if frame.opcode==0 then s.compressed else bit_and(str_byte(s.buffer,0),64)!=0 in
-    let payload=concat(s.fragment,frame.payload) in
+    let payload=if len(s.fragment)==0 then frame.payload else concat(s.fragment,frame.payload) in
     if len(payload)>s.limit then WSFeed { state=s with { failed=true },events=feed.events,ok=false } else
     if !frame.fin then WSFeed { state=s with { buffer=rest,compressed=compressed,fragment=payload,opcode=opcode },events=feed.events,ok=true } else
     ; Restore the sync flush tail, then append an empty final block so the
@@ -64,7 +83,7 @@ private fn ws_advance(move feed:WSFeed) -> WSPump
       else if frame.complete then ws_consume(feed,frame) else feed }
 fn websocket_feed(move state:WebSocket,chunk:Arr u8 n) -> WSFeed
   = if state.failed || n>33554460 then WSFeed { state=state with { failed=true },events=vec_empty::<WSEvent>(),ok=false } else
-    let initial=WSFeed { state=state with { buffer=concat(state.buffer,chunk) },events=vec_empty::<WSEvent>(),ok=true } in
+    let initial=WSFeed { state=state with { buffer=if len(state.buffer)==0 then chunk else concat(state.buffer,chunk) },events=vec_empty::<WSEvent>(),ok=true } in
     loop(p=WSPump { feed=initial,again=true }) while p.feed.ok && p.again next(ws_advance(p.feed)) yield p.feed
 ; Send an uncompressed frame when compression would increase the wire size.
 fn websocket_deflate_encode(opcode:i64,payload:Arr u8 n,masked:bool,key:Arr u8 k) -> BytesResult
@@ -76,9 +95,14 @@ fn websocket_deflate_encode(opcode:i64,payload:Arr u8 n,masked:bool,key:Arr u8 k
     if !encoded.ok then encoded else let raw=encoded.value in check len(raw)>0 in bytes_ok(set(raw,0,u8(192+opcode)))
 fn websocket_encode(opcode:i64,fin:bool,payload:Arr u8 n,masked:bool,key:Arr u8 k) -> BytesResult
   = if !ws_opcode(opcode) || n>16777216 || masked && k!=4 || opcode>=8 && (!fin || n>125) || opcode==8 && !ws_close_valid(payload) || opcode==1 && fin && !ws_utf8(payload) then bytes_error(22,"invalid WebSocket frame",0) else
-    let first=arr(i in 0..2) u8(if i==0 then opcode+(if fin then 128 else 0) else (if masked then 128 else 0)+(if n<126 then n else if n<65536 then 126 else 127)) in
+    if !masked && n<65536 then
+      let width=if n<126 then 2 else 4 in check width>0 in
+      let header=arr(i in 0..width) u8(if i==0 then opcode+(if fin then 128 else 0)
+        else if i==1 then (if n<126 then n else 126) else if i==2 then n/256 else n%256) in
+      bytes_ok(concat(header,payload))
+    else let first=arr(i in 0..2) u8(if i==0 then opcode+(if fin then 128 else 0) else (if masked then 128 else 0)+(if n<126 then n else if n<65536 then 126 else 127)) in
     let width=if n<126 then 0 else if n<65536 then 2 else 8 in check width>=0 in let length=arr(i in 0..width) u8(bit_and(shift_right(n,((if n<65536 then 2 else 8)-1-i)*8),255)) in
-    let bytes=arr(i in 0..n) u8(bit_xor(i64(payload[i]),if masked then str_byte(key,i%4) else 0)) in
+    let bytes=if !masked then payload else arr(i in 0..n) u8(bit_xor(i64(payload[i]),str_byte(key,i%4))) in
     bytes_ok(concat(first,length,if masked then key else "",bytes))
 effect(process) fn websocket_client_frame(opcode:i64,payload:Arr u8 n) -> BytesResult
   = let key=random_bytes(4) in if !key.ok then key else websocket_encode(opcode,true,payload,true,key.value)
@@ -272,12 +296,12 @@ private type WSPeer = { id:i64,socket:Ref<Socket>,decoder:WebSocket,head:Arr u8 
 ; capacity: clients at once (the arena must have room for as many). limit: the
 ; largest message. backlog: queued bytes per client. patience: milliseconds a
 ; client has to finish its handshake, or to answer a close.
-sealed type WSHub = { peers:Vec<WSPeer>,next_id:i64,capacity:i64,limit:i64,backlog:i64,patience:i64 }
+sealed type WSHub = { try_flush:bool,peers:Vec<WSPeer>,next_id:i64,capacity:i64,limit:i64,backlog:i64,patience:i64 }
 type WSHubTurn = { hub:WSHub,events:Vec<WSHubEvent>,ok:bool,error:Error }
 type WSHubSent = { hub:WSHub,ok:bool }
 fn websocket_hub(capacity:i64,limit:i64) -> WSHub
   = check capacity>=1 && capacity<=4000 && limit>=1 && limit<=16777216 in
-    WSHub { peers=vec_empty::<WSPeer>(),next_id=1,capacity=capacity,limit=limit,backlog=limit+1048576,patience=10000 }
+    WSHub { try_flush=false,peers=vec_empty::<WSPeer>(),next_id=1,capacity=capacity,limit=limit,backlog=limit+1048576,patience=10000 }
 fn websocket_hub_patience(move hub:WSHub,milliseconds:i64) -> WSHub = hub with { patience=if milliseconds<1 then 1 else milliseconds }
 fn websocket_hub_backlog(move hub:WSHub,bytes:i64) -> WSHub = hub with { backlog=if bytes<1 then 1 else bytes }
 ; Clients connected, handshake finished or not.
@@ -294,7 +318,7 @@ private fn ws_peer_close(move peer:WSPeer,code:i64,now:i64) -> WSPeer
       peer with { queue=concat(peer.queue,ws_server_frame(8,ws_close_payload(code))),closing=true,since=now }
 private fn ws_peer_queue(move peer:WSPeer,frame:Arr u8 _,backlog:i64,now:i64) -> WSPeer
   = if !peer.open || peer.closing || peer.gone then peer else
-    if len(peer.queue)+len(frame)>backlog then ws_peer_close(peer,1008,now) else peer with { queue=concat(peer.queue,frame) }
+    if len(peer.queue)+len(frame)>backlog then ws_peer_close(peer,1008,now) else peer with { queue=if len(peer.queue)==0 then frame else concat(peer.queue,frame) }
 ; Queues one message for one client. False: no such client, it is closing, or the message is invalid.
 fn websocket_hub_send(move hub:WSHub,id:i64,opcode:i64,payload:Arr u8 n) -> WSHubSent
   = let at=ws_hub_index(hub,id) in let frame=if opcode==1 || opcode==2 || opcode==9 then websocket_encode(opcode,true,payload,false,"") else bytes_error(22,"invalid WebSocket message",0) in
@@ -333,7 +357,17 @@ private fn ws_peer_frames(move work:WSPeerWork,frames:Vec<WSEvent>,now:i64) -> W
         if peer.closing then work else work with { events=vec_push(work.events,WSHubEvent { id=peer.id,kind=2,opcode=frame.opcode,payload=frame.payload }) } else work) yield work
 private fn ws_peer_fed(move work:WSPeerWork,bytes:Arr u8 _,now:i64) -> WSPeerWork
   = if len(bytes)==0 then work else
-    let fed=websocket_feed(work.peer.decoder,bytes) in
+    let decoder=work.peer.decoder in
+    ; A whole data message can go straight to the hub event vector. The
+    ; ordinary parser still owns fragments, controls and coalesced frames.
+    let first=str_byte(bytes,0) in
+    let single=(first==129 || first==130) && !work.peer.closing && !decoder.failed && !decoder.closed &&
+      decoder.opcode==0 && len(decoder.buffer)==0 in
+    let frame=if single then ws_frame(bytes,true,decoder.limit,false) else
+      WSFrame {ok=false,complete=false,fin=false,opcode=0,payload="",used=0} in
+    if frame.ok && frame.complete && frame.used==len(bytes) && (frame.opcode!=1 || ws_utf8(frame.payload)) then
+      work with {events=vec_push(work.events,WSHubEvent {id=work.peer.id,kind=2,opcode=frame.opcode,payload=frame.payload})}
+    else let fed=websocket_feed(decoder,bytes) in
     if !fed.ok then work with { peer=ws_peer_close(work.peer with { decoder=fed.state },1002,now) with { finished=true } } else
       ws_peer_frames(work with { peer=work.peer with { decoder=fed.state } },fed.events,now)
 ; Bytes from a client: its handshake first, frames after.
@@ -349,14 +383,14 @@ private fn ws_peer_bytes(move work:WSPeerWork,bytes:Arr u8 _,now:i64) -> WSPeerW
     ws_peer_fed(WSPeerWork { peer=peer with { head="",open=true,queue=answer.value,since=now },
       events=vec_push(work.events,WSHubEvent { id=peer.id,kind=1,opcode=0,payload=request.path }) },str_slice(head,request.used,len(head)),now)
 private type WSReading = { work:WSPeerWork,more:bool }
-private effect(net,process) fn ws_peer_read_step(move work:WSPeerWork,now:i64) -> WSReading
-  = let chunk=socket_try_read(borrow_ref(work.peer.socket),65536) in
+private effect(net,process) fn ws_peer_read_step(move work:WSPeerWork,now:i64,limit:i64) -> WSReading
+  = let chunk=socket_try_read(borrow_ref(work.peer.socket),limit) in
     if !chunk.ok then WSReading { more=false,work=if chunk.error.code==rt_again() || chunk.error.code==4 then work else work with { peer=work.peer with { gone=true } } } else
     if len(chunk.value)==0 then WSReading { more=false,work=work with { peer=work.peer with { gone=true } } } else
-      let fed=ws_peer_bytes(work,chunk.value,now) in WSReading { more=!fed.peer.finished && !fed.peer.gone && len(chunk.value)==65536,work=fed }
+      let fed=ws_peer_bytes(work,chunk.value,now) in WSReading { more=!fed.peer.finished && !fed.peer.gone && len(chunk.value)==limit,work=fed }
 ; Reads what a ready client has sent, a bounded amount per turn.
 private effect(net,process) fn ws_peer_read(move work:WSPeerWork,now:i64) -> WSPeerWork
-  = loop(state=WSReading { work=work,more=true },rounds=0) while state.more && rounds<8 next(ws_peer_read_step(state.work,now),rounds+1) yield state.work
+  = loop(state=WSReading { work=work,more=true },rounds=0) while state.more && rounds<8 next(ws_peer_read_step(state.work,now,if rounds==0 then 8192 else 65536),rounds+1) yield state.work
 ; Writes as much of a client's queue as it takes now.
 private effect(net,process) fn ws_peer_write(move peer:WSPeer) -> WSPeer
   = if peer.gone || len(peer.queue)==0 then peer else
@@ -390,10 +424,28 @@ private effect(fs,net,process) fn ws_hub_settle(move sweep:WSSweep,move peer:WSP
 ; One turn of the hub: see the notes above. ok is false only when the wait
 ; itself failed (error 125 when cancelled); clients' failures are events.
 effect(fs,net,time,process) fn websocket_hub_turn(arena:Arena,listener:Listener,move hub:WSHub,deadline:i64,cancellation:Cancellation) -> WSHubTurn
+  = if !hub.try_flush || vec_len(hub.peers)!=1 || is_cancelled(cancellation) then ws_wait_turn(arena,listener,hub,deadline,cancellation) else
+    match vec_get(hub.peers,0) {
+      None => ws_wait_turn(arena,listener,hub,deadline,cancellation),
+      Some(p) => if !p.open || p.closing || p.gone || len(p.queue)==0 then ws_wait_turn(arena,listener,hub,deadline,cancellation) else
+        ; One nonblocking attempt after a read. Always poll on the next
+        ; turn, even when the caller continuously queues more output.
+        let sent=ws_peer_write(p) in
+        let progress=len(sent.queue)<len(p.queue) in
+        if sent.gone then
+          let released=ref_release(sent.socket) in
+          WSHubTurn {hub=hub with {try_flush=false,peers=vec_empty::<WSPeer>()},
+            events=vec_push(vec_empty::<WSHubEvent>(),WSHubEvent {id=sent.id,kind=3,opcode=sent.code,payload=""}),ok=true,error=no_error()}
+        else
+        let next_hub=hub with {try_flush=false,peers=vec_set(hub.peers,0,sent)} in
+        if progress then WSHubTurn {hub=next_hub,events=vec_empty::<WSHubEvent>(),ok=true,error=no_error()}
+        else ws_wait_turn(arena,listener,next_hub,deadline,cancellation) }
+
+private effect(fs,net,time,process) fn ws_wait_turn(arena:Arena,listener:Listener,move hub:WSHub,deadline:i64,cancellation:Cancellation) -> WSHubTurn
   = let count=vec_len(hub.peers) in let size=if count<hub.capacity then count+1 else count in check size>=0 in
-    let wanted=loop(i=0,out=vec_empty::<Interest>()) while i<count next(i+1,match vec_get(hub.peers,i) { None => out,
-      Some(peer) => vec_push(out,socket_interest(borrow_ref(peer.socket),if len(peer.queue)>0 then 5 else 1,peer.id)) }) yield out in
-    let interests=arr(i in 0..size) match vec_get(wanted,i) { None => listener_interest(listener,0),Some(interest) => interest } in
+    let interests=loop(i=0,out=arr(j in 0..size) listener_interest(listener,0)) while i<count next(i+1,
+      match vec_get(hub.peers,i) { None => out,Some(peer) =>
+        check i>=0 && i<len(out) in set(out,i,socket_interest(borrow_ref(peer.socket),if len(peer.queue)>0 then 5 else 1,peer.id)) }) yield out in
     let wake=loop(i=0,wake=deadline) while i<count next(i+1,match vec_get(hub.peers,i) { None => wake,
       Some(peer) => if (!peer.open || peer.closing) && peer.since+hub.patience+1<wake then peer.since+hub.patience+1 else wake }) yield wake in
     let ready=reactor_wait(interests,if wake<0 then 0 else wake,cancellation) in
@@ -402,7 +454,12 @@ effect(fs,net,time,process) fn websocket_hub_turn(arena:Arena,listener:Listener,
     let patience=hub.patience in
     let read=loop(i=0,work=WSHubWork { hub=hub,events=vec_empty::<WSHubEvent>(),accept=false }) while i<vec_len(ready.events) next(i+1,
       match vec_get(ready.events,i) { None => work,Some(event) => ws_hub_ready(work,event,now) }) yield work in
+    ; No peer needs a write, timeout or teardown on an ordinary data
+    ; turn with a single open connection. Keep its existing vector.
+    let settled=if read.accept || count!=1 then false else match vec_get(read.hub.peers,0) {
+      None => false,Some(p) => p.open && !p.closing && !p.gone && len(p.queue)==0 } in
+    if settled then WSHubTurn {hub=read.hub with {try_flush=vec_len(read.events)>0},events=read.events,ok=true,error=no_error()} else
     let hub=if read.accept then ws_hub_accept(arena,listener,read.hub,now) else read.hub in
-    let swept=loop(i=0,sweep=WSSweep { kept=vec_empty::<WSPeer>(),events=read.events }) while i<vec_len(hub.peers) next(i+1,
+    let swept=loop(i=0,sweep=WSSweep { kept=vec_with_capacity::<WSPeer>(vec_len(hub.peers)),events=read.events }) while i<vec_len(hub.peers) next(i+1,
       match vec_get(hub.peers,i) { None => sweep,Some(peer) => ws_hub_settle(sweep,peer,now,patience) }) yield sweep in
-    WSHubTurn { hub=hub with { peers=swept.kept },events=swept.events,ok=true,error=no_error() }
+    WSHubTurn { hub=hub with { try_flush=vec_len(swept.events)>0,peers=swept.kept },events=swept.events,ok=true,error=no_error() }

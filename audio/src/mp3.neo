@@ -215,28 +215,37 @@ private type L3Tables = {tree:Arr i64 _,roots:Arr i64 _,lin:Arr u8 _,power:Arr f
 private fn l3_tables()->L3Tables
   = let tree=l3_tree() in let roots=l3_roots() in
     L3Tables {tree=arr(i in 0..len(tree)/2) l3_u16(tree,i*2),roots=arr(i in 0..32) l3_u16(roots,i*2),lin=l3_lins(),
-      power=arr(i in 0..1024) if i==0 then 0.0 else math_pow(f64(i),1.3333333333333333).value,
+      power=arr(i in 0..2047) if i==1023 then 0.0 else
+        (if i<1023 then -1.0 else 1.0)*math_pow(math_abs(f64(i-1023)),1.3333333333333333).value,
       steps=arr(i in 0..512) mp_step(i-256)}
 private type L3Read = {at:i64,x:Arr i64 _}
+; One lookahead covers even the longest pair with linbits and signs.
+; The last bytes are zero extended. The caller checks actual bits consumed.
+private fn l3_peek(borrow b:Arr u8 n,at:i64)->i64
+  = let i=at/8 in let word=if i+8<=n then byte_swap64(byte_read_le(b,i,8)) else
+      loop(j=0,x=0) while j<8 next(j+1,bit_or(shift_left(x,8),l3_get(b,i+j))) yield x in
+    shift_left(word,at%8)
+private fn l3_take(word:i64,at:i64,w:i64)->i64
+  = if w==0 then 0 else bit_and(shift_right(word,64-at-w),shift_left(1,w)-1)
 private fn l3_pair(borrow t:L3Tables,borrow b:Arr u8 _,move st:L3Read,book:i64)->L3Read
-  = let base=mp_i(t.roots,book) in let extra=l3_get(t.lin,book) in
-    let first=mp_i(t.tree,base+l3_bits(b,st.at,5)) in
-    let entry=loop(at=st.at,w=5,v=first) while v>=32768
-      next(at+w,v%8,mp_i(t.tree,base+8192-v/8+l3_bits(b,at+w,v%8))) yield (at+v/256)*256+v%256 in
+  = let word=l3_peek(b,st.at) in let base=mp_i(t.roots,book) in let extra=l3_get(t.lin,book) in
+    let first=mp_i(t.tree,base+l3_take(word,0,5)) in
+    let entry=loop(at=0,w=5,v=first) while v>=32768
+      next(at+w,v%8,mp_i(t.tree,base+8192-v/8+l3_take(word,at+w,v%8))) yield (at+v/256)*256+v%256 in
     let a=entry/256 in let x=entry%16 in let y=entry/16%16 in
     let ex=if x==15 then extra else 0 in let ey=if y==15 then extra else 0 in
-    let xv=if x==0 then 0 else (x+l3_bits(b,a,ex))*(1-2*l3_bits(b,a+ex,1)) in
+    let xv=if x==0 then 0 else (x+l3_take(word,a,ex))*(1-2*l3_take(word,a+ex,1)) in
     let p=a+ex+(if x==0 then 0 else 1) in
-    let yv=if y==0 then 0 else (y+l3_bits(b,p,ey))*(1-2*l3_bits(b,p+ey,1)) in
-    L3Read {at=p+ey+(if y==0 then 0 else 1),x=push(push(st.x,xv),yv)}
+    let yv=if y==0 then 0 else (y+l3_take(word,p,ey))*(1-2*l3_take(word,p+ey,1)) in
+    L3Read {at=st.at+p+ey+(if y==0 then 0 else 1),x=push(push(st.x,xv),yv)}
 private fn l3_quad(borrow b:Arr u8 _,move st:L3Read,table:i64,end:i64)->L3Read
-  = let a=st.at in let head=l3_bits(b,a,4) in
+  = let word=l3_peek(b,st.at) in let a=0 in let head=l3_take(word,a,4) in
     let code=if table==1 then l3_get(l3_tab33(),head) else l3_get(l3_tab32(),head) in
-    let leaf=if bit_and(code,8)!=0 then code else l3_get(l3_tab32(),code/8+l3_bits(b,a+4,code%4)) in
+    let leaf=if bit_and(code,8)!=0 then code else l3_get(l3_tab32(),code/8+l3_take(word,a+4,code%4)) in
     let p=a+leaf%8 in let w=leaf/128 in let x=leaf/64%2 in let y=leaf/32%2 in let z=leaf/16%2 in
-    if p+w+x+y+z>end then st with {at=end} else
-    let first=push(push(st.x,w*(1-2*l3_bits(b,p,1))),x*(1-2*l3_bits(b,p+w,1))) in
-    L3Read {at=p+w+x+y+z,x=push(push(first,y*(1-2*l3_bits(b,p+w+x,1))),z*(1-2*l3_bits(b,p+w+x+y,1)))}
+    if st.at+p+w+x+y+z>end then st with {at=end} else
+    let first=push(push(st.x,w*(1-2*l3_take(word,p,1))),x*(1-2*l3_take(word,p+w,1))) in
+    L3Read {at=st.at+p+w+x+y+z,x=push(push(first,y*(1-2*l3_take(word,p+w+x,1))),z*(1-2*l3_take(word,p+w+x+y,1)))}
 private fn l3_huffman(borrow t:L3Tables,borrow b:Arr u8 _,s:L3Side,borrow widths:Arr u8 _,at:i64,end:i64)->L3Read
   = let r0=l3_edge(widths,s.r0) in let r1=l3_edge(widths,s.r0+s.r1) in
     let pairs=loop(i=0,st=L3Read {at=at,x=arr(j in 0..0) 0}) while i<s.pairs && st.at<=end next(i+1,
@@ -252,15 +261,19 @@ private fn l3_spectrum(borrow t:L3Tables,h:L3Header,s:L3Side,borrow data:Arr u8 
     let end=at+s.size in let long=l3_long_count(h,s) in
     let valid=s.pairs<=288 && end<=len(data)*8 && f.at<=end && (s.kind!=0 || s.r0+s.r1<=22) in
     let read=if valid then l3_huffman(t,data,s,widths,f.at,end) else L3Read {at=end+1,x=arr(i in 0..0) 0} in
-    let x=loop(i=0,buf=arr(j in 0..0) 0.0) while i<40 && l3_get(widths,i)>0 next(i+1,
+    let values=read.x in
+    let x=loop(i=0,base=0,buf=arr(j in 0..576) 0.0) while i<40 && base<len(values) && base<576 && l3_get(widths,i)>0
+      next(i+1,base+l3_get(widths,i),
       let sub=if i<long then 0 else 8*bit_and(shift_right(s.sub,6-3*((i-long)%3)),7) in
       let pre=if s.kind!=2 && s.pre then l3_get(l3_g_preamp(),i-11) else 0 in
       let step=mp_f(t.steps,256+s.gain-(mp_i(f.sf,i)+pre)*s.shift-sub) in
       let count=l3_get(widths,i) in
-      loop(j=0,o=buf) while j<count next(j+1,
-        let a=mp_i(read.x,len(o)) in let q=if a<0 then 0-a else a in
-        let mag=if q<1024 then mp_f(t.power,q) else math_pow(f64(q),1.3333333333333333).value in
-        push(o,if a<0 then 0.0-step*mag else step*mag)) yield o) yield buf in
+      loop(j=base,o=buf) while j<base+count && j<len(values) && j<576 next(j+1,
+        check j>=0 && j<len(values) && j<len(o) in
+        let a=values[j] in
+        let mag=if a> -1024 && a<1024 then mp_f(t.power,1023+a) else
+          let q=math_pow(math_abs(f64(a)),1.3333333333333333).value in if a<0 then 0.0-q else q in
+        set(o,j,step*mag)) yield o) yield buf in
     L3Spectrum {ok=valid && read.at<=end,side=s,widths=widths,sf=f.sf,pos=f.pos,x=x}
 private fn l3_pan(pos:i64)->f64
   = if pos==0 then 0.0 else if pos==1 then 0.2113248654051871 else if pos==2 then 0.3660254037844386 else
@@ -309,16 +322,14 @@ private fn l3_dot18(borrow a:Arr f64 n,i:i64,borrow b:Arr f64 m,j:i64)->f64
     (a[i+8]*b[j+8]+a[i+9]*b[j+9]+a[i+10]*b[j+10]+a[i+11]*b[j+11])+
     (a[i+12]*b[j+12]+a[i+13]*b[j+13]+a[i+14]*b[j+14]+a[i+15]*b[j+15])+
     (a[i+16]*b[j+16]+a[i+17]*b[j+17])
-private type L3Bank = {f:MPFilter,cos:Arr f64 _,transpose:Arr f64 _,long:Arr f64 _,short:Arr f64 _}
+private type L3Bank = {f:MPFilter,cos:Arr f64 _,long:Arr f64 _,short:Arr f64 _}
 private fn l3_transition(kind:i64,t:i64)->f64
   = let i=if kind==3 then 35-t else t in
     if kind==0 || i<18 then math_sin(math_pi()*f64(2*i+1)/72.0) else if i<24 then 1.0 else
     if i<30 then math_sin(math_pi()*f64(2*(i-18)+1)/24.0) else 0.0
 private fn l3_bank()->L3Bank
   = L3Bank {f=mp_filter(),cos=arr(i in 0..1024) math_cos(math_pi()*f64((2*(i/32)+1)*(i%32))/64.0),
-    transpose=arr(i in 0..1024) math_cos(math_pi()*f64((2*(i%32)+1)*(i/32))/64.0),
-    long=arr(i in 0..2592) let k=i%18 in let t=i/18%36 in
-      l3_transition(i/648,t)*math_cos(math_pi()*f64((2*t+19)*(2*k+1))/72.0),
+    long=arr(i in 0..144) l3_transition(i/36,i%36),
     short=arr(i in 0..72) let k=i%6 in let t=i/6 in
       math_sin(math_pi()*f64(2*t+1)/24.0)*math_cos(math_pi()*f64((2*t+7)*(2*k+1))/24.0)}
 private fn l3_short_window(borrow bank:L3Bank,borrow x:Arr f64 _,base:i64,t:i64,w:i64)->f64
@@ -327,26 +338,330 @@ private fn l3_short_window(borrow bank:L3Bank,borrow x:Arr f64 _,base:i64,t:i64,
 private type L3Audio = {over:Arr f64 _,tail:Arr f64 _,sf:Arr i64 _,pcm:Arr i64 _}
 private fn l3_empty()->L3Audio
   = L3Audio {over=arr(i in 0..0) 0.0,tail=arr(i in 0..0) 0.0,sf=arr(i in 0..0) 0,pcm=arr(i in 0..0) 0}
+; Factor a DCT-II by mirror pairs. Each stage feeds sums to its even
+; half and differences divided by 2*cos((2k+1)*pi/(2N)) to its odd half.
+; The 32-point size is fixed by the synthesis bank.
+private fn l3_dct32(borrow x:Arr f64 n,move y:Arr f64 m,i:i64)->Arr f64 _
+  = check i>=0 && i+31<n && i+511<m in
+    let va0=x[i+0]+x[i+31] in let vb0=(x[i+0]-x[i+31])*0.50060299823519627 in
+    let va1=x[i+1]+x[i+30] in let vb1=(x[i+1]-x[i+30])*0.50547095989754365 in
+    let va2=x[i+2]+x[i+29] in let vb2=(x[i+2]-x[i+29])*0.51544730992262455 in
+    let va3=x[i+3]+x[i+28] in let vb3=(x[i+3]-x[i+28])*0.53104259108978413 in
+    let va4=x[i+4]+x[i+27] in let vb4=(x[i+4]-x[i+27])*0.55310389603444454 in
+    let va5=x[i+5]+x[i+26] in let vb5=(x[i+5]-x[i+26])*0.58293496820613389 in
+    let va6=x[i+6]+x[i+25] in let vb6=(x[i+6]-x[i+25])*0.62250412303566482 in
+    let va7=x[i+7]+x[i+24] in let vb7=(x[i+7]-x[i+24])*0.67480834145500568 in
+    let va8=x[i+8]+x[i+23] in let vb8=(x[i+8]-x[i+23])*0.74453627100229858 in
+    let va9=x[i+9]+x[i+22] in let vb9=(x[i+9]-x[i+22])*0.83934964541552681 in
+    let va10=x[i+10]+x[i+21] in let vb10=(x[i+10]-x[i+21])*0.97256823786196078 in
+    let va11=x[i+11]+x[i+20] in let vb11=(x[i+11]-x[i+20])*1.1694399334328847 in
+    let va12=x[i+12]+x[i+19] in let vb12=(x[i+12]-x[i+19])*1.4841646163141662 in
+    let va13=x[i+13]+x[i+18] in let vb13=(x[i+13]-x[i+18])*2.0577810099534108 in
+    let va14=x[i+14]+x[i+17] in let vb14=(x[i+14]-x[i+17])*3.407608418468719 in
+    let va15=x[i+15]+x[i+16] in let vb15=(x[i+15]-x[i+16])*10.190008123548033 in
+    let vaa0=va0+va15 in let vab0=(va0-va15)*0.50241928618815568 in
+    let vaa1=va1+va14 in let vab1=(va1-va14)*0.52249861493968885 in
+    let vaa2=va2+va13 in let vab2=(va2-va13)*0.56694403481635769 in
+    let vaa3=va3+va12 in let vab3=(va3-va12)*0.64682178335999008 in
+    let vaa4=va4+va11 in let vab4=(va4-va11)*0.7881546234512502 in
+    let vaa5=va5+va10 in let vab5=(va5-va10)*1.0606776859903471 in
+    let vaa6=va6+va9 in let vab6=(va6-va9)*1.7224470982383342 in
+    let vaa7=va7+va8 in let vab7=(va7-va8)*5.1011486186891553 in
+    let vaaa0=vaa0+vaa7 in let vaab0=(vaa0-vaa7)*0.50979557910415918 in
+    let vaaa1=vaa1+vaa6 in let vaab1=(vaa1-vaa6)*0.60134488693504529 in
+    let vaaa2=vaa2+vaa5 in let vaab2=(vaa2-vaa5)*0.89997622313641557 in
+    let vaaa3=vaa3+vaa4 in let vaab3=(vaa3-vaa4)*2.5629154477415055 in
+    let vaaaa0=vaaa0+vaaa3 in let vaaab0=(vaaa0-vaaa3)*0.54119610014619701 in
+    let vaaaa1=vaaa1+vaaa2 in let vaaab1=(vaaa1-vaaa2)*1.3065629648763764 in
+    let vaaaaa0=vaaaa0+vaaaa1 in let vaaaab0=(vaaaa0-vaaaa1)*0.70710678118654746 in
+    let vaaaba0=vaaab0+vaaab1 in let vaaabb0=(vaaab0-vaaab1)*0.70710678118654746 in
+    let vaaac0=vaaaba0+vaaabb0 in let vaaba0=vaab0+vaab3 in
+    let vaabb0=(vaab0-vaab3)*0.54119610014619701 in let vaaba1=vaab1+vaab2 in
+    let vaabb1=(vaab1-vaab2)*1.3065629648763764 in let vaabaa0=vaaba0+vaaba1 in
+    let vaabab0=(vaaba0-vaaba1)*0.70710678118654746 in let vaabba0=vaabb0+vaabb1 in
+    let vaabbb0=(vaabb0-vaabb1)*0.70710678118654746 in let vaabc0=vaabba0+vaabbb0 in
+    let vaac0=vaabaa0+vaabc0 in let vaac1=vaabc0+vaabab0 in
+    let vaac2=vaabab0+vaabbb0 in let vaba0=vab0+vab7 in
+    let vabb0=(vab0-vab7)*0.50979557910415918 in let vaba1=vab1+vab6 in
+    let vabb1=(vab1-vab6)*0.60134488693504529 in let vaba2=vab2+vab5 in
+    let vabb2=(vab2-vab5)*0.89997622313641557 in let vaba3=vab3+vab4 in
+    let vabb3=(vab3-vab4)*2.5629154477415055 in let vabaa0=vaba0+vaba3 in
+    let vabab0=(vaba0-vaba3)*0.54119610014619701 in let vabaa1=vaba1+vaba2 in
+    let vabab1=(vaba1-vaba2)*1.3065629648763764 in let vabaaa0=vabaa0+vabaa1 in
+    let vabaab0=(vabaa0-vabaa1)*0.70710678118654746 in let vababa0=vabab0+vabab1 in
+    let vababb0=(vabab0-vabab1)*0.70710678118654746 in let vabac0=vababa0+vababb0 in
+    let vabba0=vabb0+vabb3 in let vabbb0=(vabb0-vabb3)*0.54119610014619701 in
+    let vabba1=vabb1+vabb2 in let vabbb1=(vabb1-vabb2)*1.3065629648763764 in
+    let vabbaa0=vabba0+vabba1 in let vabbab0=(vabba0-vabba1)*0.70710678118654746 in
+    let vabbba0=vabbb0+vabbb1 in let vabbbb0=(vabbb0-vabbb1)*0.70710678118654746 in
+    let vabbc0=vabbba0+vabbbb0 in let vabc0=vabbaa0+vabbc0 in
+    let vabc1=vabbc0+vabbab0 in let vabc2=vabbab0+vabbbb0 in
+    let vac0=vabaaa0+vabc0 in let vac1=vabc0+vabac0 in
+    let vac2=vabac0+vabc1 in let vac3=vabc1+vabaab0 in
+    let vac4=vabaab0+vabc2 in let vac5=vabc2+vababb0 in
+    let vac6=vababb0+vabbbb0 in let vba0=vb0+vb15 in
+    let vbb0=(vb0-vb15)*0.50241928618815568 in let vba1=vb1+vb14 in
+    let vbb1=(vb1-vb14)*0.52249861493968885 in let vba2=vb2+vb13 in
+    let vbb2=(vb2-vb13)*0.56694403481635769 in let vba3=vb3+vb12 in
+    let vbb3=(vb3-vb12)*0.64682178335999008 in let vba4=vb4+vb11 in
+    let vbb4=(vb4-vb11)*0.7881546234512502 in let vba5=vb5+vb10 in
+    let vbb5=(vb5-vb10)*1.0606776859903471 in let vba6=vb6+vb9 in
+    let vbb6=(vb6-vb9)*1.7224470982383342 in let vba7=vb7+vb8 in
+    let vbb7=(vb7-vb8)*5.1011486186891553 in let vbaa0=vba0+vba7 in
+    let vbab0=(vba0-vba7)*0.50979557910415918 in let vbaa1=vba1+vba6 in
+    let vbab1=(vba1-vba6)*0.60134488693504529 in let vbaa2=vba2+vba5 in
+    let vbab2=(vba2-vba5)*0.89997622313641557 in let vbaa3=vba3+vba4 in
+    let vbab3=(vba3-vba4)*2.5629154477415055 in let vbaaa0=vbaa0+vbaa3 in
+    let vbaab0=(vbaa0-vbaa3)*0.54119610014619701 in let vbaaa1=vbaa1+vbaa2 in
+    let vbaab1=(vbaa1-vbaa2)*1.3065629648763764 in let vbaaaa0=vbaaa0+vbaaa1 in
+    let vbaaab0=(vbaaa0-vbaaa1)*0.70710678118654746 in let vbaaba0=vbaab0+vbaab1 in
+    let vbaabb0=(vbaab0-vbaab1)*0.70710678118654746 in let vbaac0=vbaaba0+vbaabb0 in
+    let vbaba0=vbab0+vbab3 in let vbabb0=(vbab0-vbab3)*0.54119610014619701 in
+    let vbaba1=vbab1+vbab2 in let vbabb1=(vbab1-vbab2)*1.3065629648763764 in
+    let vbabaa0=vbaba0+vbaba1 in let vbabab0=(vbaba0-vbaba1)*0.70710678118654746 in
+    let vbabba0=vbabb0+vbabb1 in let vbabbb0=(vbabb0-vbabb1)*0.70710678118654746 in
+    let vbabc0=vbabba0+vbabbb0 in let vbac0=vbabaa0+vbabc0 in
+    let vbac1=vbabc0+vbabab0 in let vbac2=vbabab0+vbabbb0 in
+    let vbba0=vbb0+vbb7 in let vbbb0=(vbb0-vbb7)*0.50979557910415918 in
+    let vbba1=vbb1+vbb6 in let vbbb1=(vbb1-vbb6)*0.60134488693504529 in
+    let vbba2=vbb2+vbb5 in let vbbb2=(vbb2-vbb5)*0.89997622313641557 in
+    let vbba3=vbb3+vbb4 in let vbbb3=(vbb3-vbb4)*2.5629154477415055 in
+    let vbbaa0=vbba0+vbba3 in let vbbab0=(vbba0-vbba3)*0.54119610014619701 in
+    let vbbaa1=vbba1+vbba2 in let vbbab1=(vbba1-vbba2)*1.3065629648763764 in
+    let vbbaaa0=vbbaa0+vbbaa1 in let vbbaab0=(vbbaa0-vbbaa1)*0.70710678118654746 in
+    let vbbaba0=vbbab0+vbbab1 in let vbbabb0=(vbbab0-vbbab1)*0.70710678118654746 in
+    let vbbac0=vbbaba0+vbbabb0 in let vbbba0=vbbb0+vbbb3 in
+    let vbbbb0=(vbbb0-vbbb3)*0.54119610014619701 in let vbbba1=vbbb1+vbbb2 in
+    let vbbbb1=(vbbb1-vbbb2)*1.3065629648763764 in let vbbbaa0=vbbba0+vbbba1 in
+    let vbbbab0=(vbbba0-vbbba1)*0.70710678118654746 in let vbbbba0=vbbbb0+vbbbb1 in
+    let vbbbbb0=(vbbbb0-vbbbb1)*0.70710678118654746 in let vbbbc0=vbbbba0+vbbbbb0 in
+    let vbbc0=vbbbaa0+vbbbc0 in let vbbc1=vbbbc0+vbbbab0 in
+    let vbbc2=vbbbab0+vbbbbb0 in let vbc0=vbbaaa0+vbbc0 in
+    let vbc1=vbbc0+vbbac0 in let vbc2=vbbac0+vbbc1 in
+    let vbc3=vbbc1+vbbaab0 in let vbc4=vbbaab0+vbbc2 in
+    let vbc5=vbbc2+vbbabb0 in let vbc6=vbbabb0+vbbbbb0 in
+    let vc0=vbaaaa0+vbc0 in let vc1=vbc0+vbac0 in
+    let vc2=vbac0+vbc1 in let vc3=vbc1+vbaac0 in
+    let vc4=vbaac0+vbc2 in let vc5=vbc2+vbac1 in
+    let vc6=vbac1+vbc3 in let vc7=vbc3+vbaaab0 in
+    let vc8=vbaaab0+vbc4 in let vc9=vbc4+vbac2 in
+    let vc10=vbac2+vbc5 in let vc11=vbc5+vbaabb0 in
+    let vc12=vbaabb0+vbc6 in let vc13=vbc6+vbabbb0 in
+    let vc14=vbabbb0+vbbbbb0 in let y=set(y,i+480+0,vaaaaa0) in
+    let y=set(y,i+480+1,vc0) in let y=set(y,i+480+2,vac0) in
+    let y=set(y,i+480+3,vc1) in let y=set(y,i+480+4,vaac0) in
+    let y=set(y,i+480+5,vc2) in let y=set(y,i+480+6,vac1) in
+    let y=set(y,i+480+7,vc3) in let y=set(y,i+480+8,vaaac0) in
+    let y=set(y,i+480+9,vc4) in let y=set(y,i+480+10,vac2) in
+    let y=set(y,i+480+11,vc5) in let y=set(y,i+480+12,vaac1) in
+    let y=set(y,i+480+13,vc6) in let y=set(y,i+480+14,vac3) in
+    let y=set(y,i+480+15,vc7) in let y=set(y,i+480+16,vaaaab0) in
+    let y=set(y,i+480+17,vc8) in let y=set(y,i+480+18,vac4) in
+    let y=set(y,i+480+19,vc9) in let y=set(y,i+480+20,vaac2) in
+    let y=set(y,i+480+21,vc10) in let y=set(y,i+480+22,vac5) in
+    let y=set(y,i+480+23,vc11) in let y=set(y,i+480+24,vaaabb0) in
+    let y=set(y,i+480+25,vc12) in let y=set(y,i+480+26,vac6) in
+    let y=set(y,i+480+27,vc13) in let y=set(y,i+480+28,vaabbb0) in
+    let y=set(y,i+480+29,vc14) in let y=set(y,i+480+30,vabbbb0) in
+    let y=set(y,i+480+31,vbbbbb0) in
+    y
+
+; The preceding fifteen synthesis slots share one contiguous history
+; with this granule. Adjacent taps alternate between the two row halves.
+private fn l3_window(borrow bank:Arr f64 n,borrow rows:Arr f64 m,j:i64,k:i64)->f64
+  = let odd=k+(if j<=16 then 16-j else j-16) in
+    let even=k+(if j==16 then 0 else if j<16 then 16+j else 48-j) in
+    check j>=0 && j+480<n && even>=448 && even<m && odd>=480 && odd<m in
+    let a=if j==16 then 0.0 else
+      bank[j+0]*rows[even-0]+
+      bank[j+64]*rows[even-64]+
+      bank[j+128]*rows[even-128]+
+      bank[j+192]*rows[even-192]+
+      bank[j+256]*rows[even-256]+
+      bank[j+320]*rows[even-320]+
+      bank[j+384]*rows[even-384]+
+      bank[j+448]*rows[even-448] in
+    let b=bank[j+32]*rows[odd-32]+
+      bank[j+96]*rows[odd-96]+
+      bank[j+160]*rows[odd-160]+
+      bank[j+224]*rows[odd-224]+
+      bank[j+288]*rows[odd-288]+
+      bank[j+352]*rows[odd-352]+
+      bank[j+416]*rows[odd-416]+
+      bank[j+480]*rows[odd-480] in
+    (if j<16 then a else 0.0-a)-b
+
+; Long-block IMDCT. Factor the 18-point DCT-IV through a scaled
+; DCT-II with two nine-point halves. Mirror the 18 independent values
+; and apply the requested normal, start or stop window.
+private fn l3_long_block(borrow a:Arr f64 n,borrow window:Arr f64 m,base:i64,row:i64,move out:Arr f64 r,at:i64)->Arr f64 _
+  = check base>=0 && base+17<n && row>=0 && row+35<m && at>=0 && at+1120<r in
+    let x0=a[base+0]*0.50047634258165996 in
+    let x1=a[base+1]*0.50431448029007642 in
+    let x2=a[base+2]*0.51213975715725457 in
+    let x3=a[base+3]*0.52426456257040532 in
+    let x4=a[base+4]*0.54119610014619701 in
+    let x5=a[base+5]*0.56369097343317121 in
+    let x6=a[base+6]*0.5928445237170803 in
+    let x7=a[base+7]*0.63023620700513228 in
+    let x8=a[base+8]*0.67817085245462838 in
+    let x9=a[base+9]*0.74009361646113059 in
+    let x10=a[base+10]*0.82133981585229077 in
+    let x11=a[base+11]*0.93057949835178888 in
+    let x12=a[base+12]*1.0828402851000998 in
+    let x13=a[base+13]*1.3065629648763764 in
+    let x14=a[base+14]*1.6627547617115199 in
+    let x15=a[base+15]*2.310113157672649 in
+    let x16=a[base+16]*3.8306487877701909 in
+    let x17=a[base+17]*11.462792813026672 in
+    let e0=x0+x17 in
+    let e1=x1+x16 in
+    let e2=x2+x15 in
+    let e3=x3+x14 in
+    let e4=x4+x13 in
+    let e5=x5+x12 in
+    let e6=x6+x11 in
+    let e7=x7+x10 in
+    let e8=x8+x9 in
+    let evenp0=e0+e8 in
+    let evenp1=e1+e7 in
+    let evenp2=e2+e6 in
+    let evenp3=e3+e5 in
+    let evenm0=e0-e8 in
+    let evenm1=e1-e7 in
+    let evenm2=e2-e6 in
+    let evenm3=e3-e5 in
+    let even0=evenp0+evenp1+evenp2+evenp3+e4 in
+    let even1=evenm0*0.98480775301220802+evenm1*0.86602540378443871+evenm2*0.64278760968653936+evenm3*0.34202014332566882 in
+    let even2=evenp0*0.93969262078590843+evenp1*0.50000000000000011-evenp2*0.1736481776669303-evenp3*0.7660444431189779-e4 in
+    let even3=evenm0*0.86602540378443871-evenm2*0.86602540378443871-evenm3*0.86602540378443882 in
+    let even4=evenp0*0.76604444311897801-evenp1*0.49999999999999983-evenp2*0.93969262078590843+evenp3*0.17364817766692997+e4 in
+    let even5=evenm0*0.64278760968653936-evenm1*0.86602540378443849-evenm2*0.34202014332566855+evenm3*0.98480775301220802 in
+    let even6=evenp0*0.50000000000000011-evenp1+evenp2*0.50000000000000011+evenp3*0.50000000000000056-e4 in
+    let even7=evenm0*0.34202014332566882-evenm1*0.86602540378443882+evenm2*0.98480775301220802-evenm3*0.64278760968653847 in
+    let even8=evenp0*0.17364817766693041-evenp1*0.50000000000000044+evenp2*0.76604444311897812-evenp3*0.93969262078590865+e4 in
+    let d0=(x0-x17)*0.50190991877167368 in
+    let d1=(x1-x16)*0.51763809020504148 in
+    let d2=(x2-x15)*0.55168895948124586 in
+    let d3=(x3-x14)*0.61038729438072803 in
+    let d4=(x4-x13)*0.70710678118654746 in
+    let d5=(x5-x12)*0.87172339781054908 in
+    let d6=(x6-x11)*1.1831007915762493 in
+    let d7=(x7-x10)*1.9318516525781368 in
+    let d8=(x8-x9)*5.7368566228349156 in
+    let vp0=d0+d8 in
+    let vp1=d1+d7 in
+    let vp2=d2+d6 in
+    let vp3=d3+d5 in
+    let vm0=d0-d8 in
+    let vm1=d1-d7 in
+    let vm2=d2-d6 in
+    let vm3=d3-d5 in
+    let v0=vp0+vp1+vp2+vp3+d4 in
+    let v1=vm0*0.98480775301220802+vm1*0.86602540378443871+vm2*0.64278760968653936+vm3*0.34202014332566882 in
+    let v2=vp0*0.93969262078590843+vp1*0.50000000000000011-vp2*0.1736481776669303-vp3*0.7660444431189779-d4 in
+    let v3=vm0*0.86602540378443871-vm2*0.86602540378443871-vm3*0.86602540378443882 in
+    let v4=vp0*0.76604444311897801-vp1*0.49999999999999983-vp2*0.93969262078590843+vp3*0.17364817766692997+d4 in
+    let v5=vm0*0.64278760968653936-vm1*0.86602540378443849-vm2*0.34202014332566855+vm3*0.98480775301220802 in
+    let v6=vp0*0.50000000000000011-vp1+vp2*0.50000000000000011+vp3*0.50000000000000056-d4 in
+    let v7=vm0*0.34202014332566882-vm1*0.86602540378443882+vm2*0.98480775301220802-vm3*0.64278760968653847 in
+    let v8=vp0*0.17364817766693041-vp1*0.50000000000000044+vp2*0.76604444311897812-vp3*0.93969262078590865+d4 in
+    let odd0=v0+v1 in
+    let odd1=v1+v2 in
+    let odd2=v2+v3 in
+    let odd3=v3+v4 in
+    let odd4=v4+v5 in
+    let odd5=v5+v6 in
+    let odd6=v6+v7 in
+    let odd7=v7+v8 in
+    let h0=even0+odd0 in
+    let h1=odd0+even1 in
+    let h2=even1+odd1 in
+    let h3=odd1+even2 in
+    let h4=even2+odd2 in
+    let h5=odd2+even3 in
+    let h6=even3+odd3 in
+    let h7=odd3+even4 in
+    let h8=even4+odd4 in
+    let h9=odd4+even5 in
+    let h10=even5+odd5 in
+    let h11=odd5+even6 in
+    let h12=even6+odd6 in
+    let h13=odd6+even7 in
+    let h14=even7+odd7 in
+    let h15=odd7+even8 in
+    let h16=even8+v8 in
+    let h17=v8 in
+    let out=set(out,at+0,h9*window[row+0]) in
+    let out=set(out,at+32,h10*window[row+1]) in
+    let out=set(out,at+64,h11*window[row+2]) in
+    let out=set(out,at+96,h12*window[row+3]) in
+    let out=set(out,at+128,h13*window[row+4]) in
+    let out=set(out,at+160,h14*window[row+5]) in
+    let out=set(out,at+192,h15*window[row+6]) in
+    let out=set(out,at+224,h16*window[row+7]) in
+    let out=set(out,at+256,h17*window[row+8]) in
+    let out=set(out,at+288,(0.0-h17)*window[row+9]) in
+    let out=set(out,at+320,(0.0-h16)*window[row+10]) in
+    let out=set(out,at+352,(0.0-h15)*window[row+11]) in
+    let out=set(out,at+384,(0.0-h14)*window[row+12]) in
+    let out=set(out,at+416,(0.0-h13)*window[row+13]) in
+    let out=set(out,at+448,(0.0-h12)*window[row+14]) in
+    let out=set(out,at+480,(0.0-h11)*window[row+15]) in
+    let out=set(out,at+512,(0.0-h10)*window[row+16]) in
+    let out=set(out,at+544,(0.0-h9)*window[row+17]) in
+    let out=set(out,at+576,(0.0-h8)*window[row+18]) in
+    let out=set(out,at+608,(0.0-h7)*window[row+19]) in
+    let out=set(out,at+640,(0.0-h6)*window[row+20]) in
+    let out=set(out,at+672,(0.0-h5)*window[row+21]) in
+    let out=set(out,at+704,(0.0-h4)*window[row+22]) in
+    let out=set(out,at+736,(0.0-h3)*window[row+23]) in
+    let out=set(out,at+768,(0.0-h2)*window[row+24]) in
+    let out=set(out,at+800,(0.0-h1)*window[row+25]) in
+    let out=set(out,at+832,(0.0-h0)*window[row+26]) in
+    let out=set(out,at+864,(0.0-h0)*window[row+27]) in
+    let out=set(out,at+896,(0.0-h1)*window[row+28]) in
+    let out=set(out,at+928,(0.0-h2)*window[row+29]) in
+    let out=set(out,at+960,(0.0-h3)*window[row+30]) in
+    let out=set(out,at+992,(0.0-h4)*window[row+31]) in
+    let out=set(out,at+1024,(0.0-h5)*window[row+32]) in
+    let out=set(out,at+1056,(0.0-h6)*window[row+33]) in
+    let out=set(out,at+1088,(0.0-h7)*window[row+34]) in
+    let out=set(out,at+1120,(0.0-h8)*window[row+35]) in
+    out
+
 private fn l3_synth(borrow bank:L3Bank,h:L3Header,borrow prev:L3Audio,borrow s:L3Spectrum,borrow raw:Arr f64 _)->L3Audio
   = let x=l3_reorder(h,s,raw) in
     let long=if s.side.kind!=2 then 32 else if s.side.mixed then (if h.hz==8000 then 4 else 2) else 0 in
-    let a=arr(i in 0..576) if i>=long*18-8 then mp_f(x,i) else mp_alias(bank.f,x,i,false) in
-    let active=arr(b in 0..32) mp_peak(a,b*18,b*18+18)>0.0 in
-    let hybrid=arr(i in 0..1152) let t=i%36 in let b=i/36 in let base=b*18 in
-      check b>=0 && b<32 in if !active[b] then 0.0 else if b>=long then
-        l3_short_window(bank,a,base,t,0)+l3_short_window(bank,a,base,t,1)+l3_short_window(bank,a,base,t,2)
-      else let row=(if s.side.kind==2 then 0 else s.side.kind*648)+18*t in
-        l3_dot18(a,base,bank.long,row) in
-    let sub=arr(i in 0..576) mp_sign(i/32,i%32)*(mp_f(hybrid,(i%32)*36+i/32)+mp_f(prev.over,i)) in
-    let cos=arr(i in 0..576) l3_dot32(sub,(i/32)*32,bank.transpose,(i%32)*32) in
-    let rows=arr(i in 0..1152) let j=i%64+16 in let base=(i/64)*32 in
-      if j<32 then mp_f(cos,base+j) else if j==32 then 0.0 else 0.0-mp_f(cos,base+(if j<=64 then 64-j else j-64)) in
+    ; One rotation supplies both sides of each anti-alias boundary.
+    let cs=bank.f.cs in let ca=bank.f.ca in
+    let a=loop(k=8,o=x) while k<long*8 next(k+1,
+      let i=k/8 in let j=k%8 in
+      let hi=i*18+j in let lo=i*18-1-j in
+      check lo>=0 && lo<len(o) && hi>=0 && hi<len(o) && j>=0 && j<len(cs) && j<len(ca) in
+      let l=o[lo] in let h=o[hi] in
+      set(set(o,lo,l*cs[j]-h*ca[j]),hi,h*cs[j]+l*ca[j])) yield o in
+    let row=if s.side.kind==2 then 0 else s.side.kind*36 in
+    let hybrid=loop(b=0,out=arr(i in 0..1152) 0.0) while b<32 next(b+1,
+      let base=b*18 in let at=b in
+      let silent=loop(j=base) while j<base+18 && mp_f(a,j)==0.0 next(j+1) yield j==base+18 in
+      if silent then out else if b<long then l3_long_block(a,bank.long,base,row,out,at) else
+        loop(t=6,x=out) while t<30 next(t+1,check at+32*t>=0 && at+32*t<len(x) in
+          set(x,at+32*t,l3_short_window(bank,a,base,t,0)+l3_short_window(bank,a,base,t,1)+l3_short_window(bank,a,base,t,2))) yield x) yield out in
+    check len(hybrid)==1152 in
+    let last=prev.over in
+    let sub=if len(last)==1152 then arr(i in 0..576) mp_sign(i/32,i%32)*(hybrid[i]+last[i+576])
+      else arr(i in 0..576) mp_sign(i/32,i%32)*hybrid[i] in
+    ; Only 32 of each slot's 64 cosine values are independent.
+    let rows=loop(i=0,buf=arr(j in 0..1056) if j<480 then mp_f(prev.tail,j) else 0.0)
+      while i<576 next(i+32,l3_dct32(sub,buf,i)) yield buf in
     let pcm=arr(i in 0..576) let slot=i/32 in let j=i%32 in
-      let x=loop(t=0,total=0.0) while t<16 next(t+1,let at=(slot-t)*64+(t%2)*32+j in
-        total+mp_f(bank.f.window,32*t+j)*(if at<0 then mp_f(prev.tail,960+at) else mp_f(rows,at))) yield total*32768.0 in
-      if x>=32767.0 then 32767 else if x<= -32768.0 then -32768 else i64(x+(if x>=0.0 then 0.5 else -0.5)) in
-    L3Audio {over=arr(i in 0..576) mp_f(hybrid,(i%32)*36+i/32+18),
-      tail=arr(i in 0..960) mp_f(rows,192+i),sf=s.sf,pcm=pcm}
+      let x=l3_window(bank.f.window,rows,j,480+slot*32)*32768.0 in
+      ; In this binade a double's low bits are the rounded integer.
+      ; Only the low 16 bits are emitted. Clip before converting.
+      if x>=32767.0 then 32767 else if x<= -32768.0 then -32768 else float_bits(x+6755399441055744.0) in
+    L3Audio {over=hybrid,
+      tail=arr(i in 0..480) mp_f(rows,576+i),sf=s.sf,pcm=pcm}
 
 
 private type L3Decoded = {ok:bool,left:L3Audio,right:L3Audio,at:i64,pcm:Arr u8 _}
@@ -359,9 +674,15 @@ private fn l3_granule(borrow bank:L3Bank,borrow t:L3Tables,h:L3Header,borrow fra
     let left=l3_synth(bank,h,prev.left,l,l3_stereo(h,l,r,false)) in
     let right=if h.ch==1 then l3_empty() else l3_synth(bank,h,prev.right,r,l3_stereo(h,l,r,true)) in
     check h.ch>=1 && h.ch<=2 in
-    let pcm=arr(i in 0..1152*h.ch) let j=i/2/h.ch in
-      let x=if i/2%h.ch==0 then mp_i(left.pcm,j) else mp_i(right.pcm,j) in
-      u8(bit_and(shift_right(x,8*(i%2)),255)) in
+    let x=left.pcm in let y=right.pcm in check len(x)==576 in
+    let pcm=if h.ch==1 then
+      loop(i=0,buf=arr(j in 0..1152) u8(0)) while i<576 next(i+1,
+        check i>=0 in byte_write_le(buf,2*i,bit_and(x[i],65535),2)) yield buf
+    else check len(y)==576 in
+      loop(i=0,buf=arr(j in 0..2304) u8(0)) while i<576 next(i+1,
+        check i>=0 in
+        let pair=bit_or(bit_and(x[i],65535),shift_left(bit_and(y[i],65535),16)) in
+        byte_write_le(buf,4*i,pair,4)) yield buf in
     L3Decoded {ok=true,left=left,right=right,at=if h.ch==1 then at else at+r.side.size,pcm=concat(prev.pcm,pcm)}
 private fn l3_crc(borrow frame:Arr u8 _,h:L3Header)->bool
   = if h.offset==4 then true else

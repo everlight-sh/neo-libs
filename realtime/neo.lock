@@ -18,7 +18,7 @@
       "dependency_paths": {},
       "name": "neo-websocket",
       "path": "../websocket",
-      "sha256": "331e9ca025925b92e4e7d5e6352ba3948741f66ee3143399451baa111c6a45e4",
+      "sha256": "f5573f7d1b5998ab1cfca6a0f7f9926104de26c38cae2751f5196363f153a425",
       "version": "0.1.0"
     }
   },

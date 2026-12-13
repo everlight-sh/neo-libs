@@ -114,6 +114,21 @@ class WebSocketServerTests(unittest.TestCase):
         self.assertEqual(out[:3],['open 1 /room','open 2 /room?x=1','open 3 /other'])
         self.assertEqual(sorted(out[3:-2]),sorted(['open 7 /room','closed 7 1006','open 8 /room','closed 8 1006','closed 1 1000','closed 2 1001','closed 3 1006']))
         self.assertEqual(out[-2:],['left 5 connected 0','server OK'])
+    def test_hub_mask_boundaries(self):
+        server=Server(self.binary,'hub',1)
+        with server.connect() as peer:
+            self.assertTrue(upgrade(peer).startswith(b'HTTP/1.1 101'))
+            self.assertEqual(receive(peer),(1,b'welcome 1 /room'))
+            for size in [*range(10),31,32,33,63,64,65,125,126,127,4096,8191,8192,8193,65535,65536]:
+                data=bytes(i%251 for i in range(size))
+                send(peer,2,data)
+                self.assertEqual(receive(peer),(2,data))
+            send(peer,2,b'part',False)
+            send(peer,0,b'two')
+            self.assertEqual(receive(peer),(2,b'parttwo'))
+            send(peer,8,b'\x03\xe8')
+            self.assertEqual(receive(peer),(8,b'\x03\xe8'))
+        server.finish()
     def test_hub_slow_client_is_closed(self):
         server=Server(self.binary,'hub',2);slow,fast=server.connect(),server.connect()
         slow.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
