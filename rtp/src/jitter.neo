@@ -1,0 +1,217 @@
+import "std:vec"
+
+; An adaptive jitter buffer for one stream of fixed-length audio frames.
+;
+; The network side calls jitter_push for every packet as it arrives; the
+; playout side calls jitter_pop once for every frame it has to produce (every
+; 20 ms for 20 ms frames). Both pass the same monotonic clock in milliseconds.
+; Nothing here reads a clock, a socket or a codec.
+;
+;   let buffer=jitter_new(8000,160,20,400) in            ; G.711, 20 ms frames, 20 to 400 ms of delay
+;   let buffer=jitter_push(buffer,p.ssrc,p.timestamp,p.marker,p.payload,now) in
+;   let frame=jitter_pop(buffer,now) in                  ; frame.state is the buffer to carry on
+;   ; frame.kind: 0 play silence, 1 decode frame.payload, 2 or 3 conceal one frame
+;
+; How it adapts. Every arrival gives one sample of the delay the network added
+; to that packet, measured against the fastest packet of the last 256. The
+; wanted delay is the value that 15 of 16 of those samples stay under, plus one
+; frame, kept between the floor and the ceiling given to jitter_new; it rises
+; with the first late burst and falls when the burst has left the window.
+; Playout starts once the first frame has been delayed that long. After that
+; the buffer compares the delay it is adding with the wanted one whenever the
+; frame to play is not there. Played sooner than wanted, it waits: one frame
+; is concealed and the position is held, so the late packet is still played,
+; one frame later than before. Otherwise it moves on, and a packet that comes
+; after that is counted late and dropped. It shortens the delay by dropping
+; one frame every ten pops once the delay has been more than two frames over
+; the wanted one for fifty pops in a row, and every other pop while it is more
+; than twice the wanted delay and four frames over, as after a stalled network
+; delivers a burst. A sender whose clock runs fast or slow is absorbed the
+; same way, since delays are measured against the fastest recent packet.
+;
+; What a pop gives:
+;   0  nothing to play: before the first packet, while filling, or after the
+;      stream paused (no packet for the wanted delay and at least 200 ms).
+;   1  a frame: payload, its RTP timestamp and marker.
+;   2  the frame is lost and later ones are held: conceal one frame. ahead
+;      holds the payload of the frame that follows, when it is here, for a
+;      codec that can recover the lost frame from it (Opus in-band FEC).
+;   3  nothing to play yet, the buffer is waiting or empty: conceal one frame.
+;
+; Limits: one stream (a new SSRC starts over), one frame length for the life
+; of the buffer, at most 120 ms a frame, a ceiling of at most 2,000 ms. A
+; packet is placed by its timestamp alone; sequence numbers are not used, so
+; duplicates and reordering need no other handling. Time-stretching is the
+; caller's business: the buffer drops or repeats whole frames only.
+type JitterHeld = { timestamp:i64, marker:bool, payload:Arr u8 _ }
+sealed type Jitter = { ok:bool, clock:i64, frame:i64, floor:i64, ceiling:i64, capacity:i64,
+  started:bool, playing:bool, ssrc:i64, position:i64, held:Vec<JitterHeld>, first_at:i64, last_now:i64,
+  anchor:i64, anchor_long:i64, least:i64, transits:Arr i64 _, filled:i64, cursor:i64, target:i64, over:i64, empty:i64,
+  received:i64, played:i64, lost:i64, late:i64, duplicate:i64, underruns:i64, skipped:i64, dropped:i64, resets:i64 }
+type JitterFrame = { state:Jitter, kind:i64, timestamp:i64, marker:bool, payload:Arr u8 _, ahead:Arr u8 _ }
+; received: packets accepted or counted below. played: frames given as kind 1.
+; lost: kind 2 pops. underruns: kind 3 pops. late: packets that arrived after
+; their frame was due. duplicate: packets whose frame was already held.
+; skipped: frames dropped to shorten the delay. dropped: packets pushed out
+; because the buffer was full. resets: restarts after a new SSRC or a jump in
+; the timestamps.
+type JitterStats = { received:i64, played:i64, lost:i64, late:i64, duplicate:i64, underruns:i64, skipped:i64, dropped:i64, resets:i64 }
+
+private fn jb_ring() -> i64 = 256
+; a-b for 32-bit RTP timestamps, as a signed distance.
+private fn jb_diff(a:i64,b:i64) -> i64
+  = let raw=(a-b)%4294967296 in let d=if raw<0 then raw+4294967296 else raw in if d>=2147483648 then d-4294967296 else d
+private fn jb_wrap(t:i64) -> i64 = let raw=t%4294967296 in if raw<0 then raw+4294967296 else raw
+private fn jb_units(clock:i64,ms:i64) -> i64 = ms*clock/1000
+private fn jb_ms(clock:i64,units:i64) -> i64 = if clock<=0 then 0 else units*1000/clock
+private fn jb_at(borrow values:Arr i64 n,i:i64) -> i64 = if i>=0 && i<n then values[i] else 0
+private fn jb_empty() -> Vec<JitterHeld> = vec_empty::<JitterHeld>()
+private fn jb_none() -> JitterHeld = JitterHeld { timestamp=0,marker=false,payload="" }
+private fn jb_get(held:Vec<JitterHeld>,i:i64) -> JitterHeld = match vec_get(held,i) { None => jb_none(),Some(p) => p }
+
+; clock: the RTP clock rate in Hz (8000 for G.711, 48000 for Opus). frame: the
+; length of one frame in RTP timestamp units (160 for 20 ms at 8 kHz, 960 at
+; 48 kHz). floor and ceiling: the least and the most delay in milliseconds.
+; Check jitter_ready: wrong arguments give a buffer that takes and gives nothing.
+fn jitter_new(clock:i64,frame:i64,floor:i64,ceiling:i64) -> Jitter
+  = let ok=clock>=1000 && clock<=384000 && frame>=1 && frame*1000<=clock*120 && floor>=0 && floor<=ceiling && ceiling<=2000 in
+    let capacity=if ok && frame>0 then jb_units(clock,ceiling)/frame+16 else 0 in
+    Jitter { ok=ok,clock=clock,frame=frame,floor=floor,ceiling=ceiling,capacity=capacity,
+      started=false,playing=false,ssrc=0,position=0,held=jb_empty(),first_at=0,last_now=0,
+      anchor=0,anchor_long=0,least=0,transits=arr(i in 0..256) 0,filled=0,cursor=0,target=floor,over=0,empty=0,
+      received=0,played=0,lost=0,late=0,duplicate=0,underruns=0,skipped=0,dropped=0,resets=0 }
+fn jitter_ready(borrow buffer:Jitter) -> bool = buffer.ok
+
+; The smallest and the largest signed distance from ref among the held frames; 0 when none.
+private fn jb_reach(held:Vec<JitterHeld>,ref:i64,newest:bool) -> i64
+  = loop(i=0,best=0) while i<vec_len(held)
+      next(i+1,let d=jb_diff(jb_get(held,i).timestamp,ref) in if i==0 || (newest && d>best) || (!newest && d<best) then d else best) yield best
+; The held frame that starts in [position, position+frame), the earliest of them; -1 when none.
+private fn jb_slot(held:Vec<JitterHeld>,position:i64,frame:i64) -> i64
+  = loop(i=0,slot= -1,best=frame) while i<vec_len(held)
+      next(i+1,
+        let d=jb_diff(jb_get(held,i).timestamp,position) in if d>=0 && d<best then i else slot,
+        let d=jb_diff(jb_get(held,i).timestamp,position) in if d>=0 && d<best then d else best) yield slot
+private fn jb_oldest(held:Vec<JitterHeld>) -> i64
+  = let ref=jb_get(held,0).timestamp in loop(i=0,slot= -1,best=0) while i<vec_len(held)
+      next(i+1,
+        let d=jb_diff(jb_get(held,i).timestamp,ref) in if slot<0 || d<best then i else slot,
+        let d=jb_diff(jb_get(held,i).timestamp,ref) in if slot<0 || d<best then d else best) yield slot
+private fn jb_remove(held:Vec<JitterHeld>,slot:i64) -> Vec<JitterHeld>
+  = loop(i=0,out=jb_empty()) while i<vec_len(held) next(i+1,if i==slot then out else vec_push(out,jb_get(held,i))) yield out
+; Drops what lies before position (frames overtaken by a skip or an overflow).
+private fn jb_trim(held:Vec<JitterHeld>,position:i64) -> Vec<JitterHeld>
+  = loop(i=0,out=jb_empty()) while i<vec_len(held) next(i+1,if jb_diff(jb_get(held,i).timestamp,position)<0 then out else vec_push(out,jb_get(held,i))) yield out
+
+; The wanted delay in ms from the arrival samples: over the fastest of them,
+; the smallest delay that all but one in sixteen stay within, plus one frame.
+private fn jb_least(borrow transits:Arr i64 n,filled:i64) -> i64
+  = loop(i=0,least=0) while i<filled next(i+1,let v=jb_at(transits,i) in if i==0 || v<least then v else least) yield least
+private fn jb_above(borrow transits:Arr i64 n,filled:i64,least:i64,limit:i64) -> i64
+  = loop(i=0,count=0) while i<filled next(i+1,if jb_at(transits,i)-least>limit then count+1 else count) yield count
+type JitterSpan = { low:i64, high:i64 }
+private fn jb_halve(borrow transits:Arr i64 n,filled:i64,least:i64,span:JitterSpan) -> JitterSpan
+  = let middle=(span.low+span.high)/2 in
+    if jb_above(transits,filled,least,middle)<=filled/16 then JitterSpan { low=span.low,high=middle } else JitterSpan { low=middle+1,high=span.high }
+private fn jb_wanted(borrow transits:Arr i64 n,filled:i64,least:i64,clock:i64,frame:i64,floor:i64,ceiling:i64) -> i64
+  = let span=loop(span=JitterSpan { low=0,high=ceiling }) while span.low<span.high next(jb_halve(transits,filled,least,span)) yield span in
+    let margin=jb_ms(clock,frame) in let wanted=span.low+(if margin<1 then 1 else margin) in
+    if wanted<floor then floor else if wanted>ceiling then ceiling else wanted
+
+; A fresh stream that begins with this packet.
+private fn jb_begin(move b:Jitter,ssrc:i64,timestamp:i64,now:i64,again:bool) -> Jitter
+  = b with { started=true,playing=false,ssrc=ssrc,position=timestamp,held=jb_empty(),first_at=now,
+      anchor=timestamp,anchor_long=1099511627776,least=0,transits=arr(i in 0..256) 0,filled=0,cursor=0,target=b.floor,over=0,empty=0,
+      resets=if again then b.resets+1 else b.resets }
+; Records one arrival and renews the wanted delay.
+private fn jb_measure(move b:Jitter,timestamp:i64,now:i64) -> Jitter
+  = let step=jb_diff(timestamp,b.anchor) in let long=b.anchor_long+step in
+    let transit=now-jb_ms(b.clock,long) in let cursor=b.cursor in
+    let transits=arr(k in 0..256) if k==cursor then transit else jb_at(b.transits,k) in
+    let filled=if b.filled<jb_ring() then b.filled+1 else b.filled in
+    let least=jb_least(transits,filled) in let target=jb_wanted(transits,filled,least,b.clock,b.frame,b.floor,b.ceiling) in
+    b with { anchor=if step>0 then timestamp else b.anchor,anchor_long=if step>0 then long else b.anchor_long,
+      least=least,transits=transits,filled=filled,cursor=(cursor+1)%256,target=target }
+private fn jb_known(held:Vec<JitterHeld>,timestamp:i64) -> bool
+  = loop(i=0,found=false) while !found && i<vec_len(held) next(i+1,jb_get(held,i).timestamp==timestamp) yield found
+; Keeps the packet. A full buffer gives up its oldest frame first.
+private fn jb_keep(move b:Jitter,timestamp:i64,marker:bool,payload:Arr u8 n,now:i64) -> Jitter
+  = if jb_known(b.held,timestamp) then b with { duplicate=b.duplicate+1 } else
+    let full=vec_len(b.held)>=b.capacity && vec_len(b.held)>0 in
+    let room=if full then jb_remove(b.held,jb_oldest(b.held)) else b.held in
+    let first=vec_len(room)==0 in
+    let held=vec_push(room,JitterHeld { timestamp=timestamp,marker=marker,payload=payload }) in
+    let position=if full && b.playing then jb_get(held,jb_oldest(held)).timestamp else b.position in
+    b with { held=held,position=position,dropped=if full then b.dropped+1 else b.dropped,first_at=if first && !b.playing then now else b.first_at }
+; One arriving packet: its SSRC, RTP timestamp, marker bit and payload, and the
+; time it arrived. Time must not run backwards; a call that breaks that, or a
+; timestamp outside 0 to 2^32-1, changes nothing.
+fn jitter_push(move buffer:Jitter,ssrc:i64,timestamp:i64,marker:bool,payload:Arr u8 n,now:i64) -> Jitter
+  = if !buffer.ok || now<0 || now<buffer.last_now || timestamp<0 || timestamp>4294967295 then buffer else
+    let b=buffer with { last_now=now,received=buffer.received+1 } in
+    let b=if !b.started then jb_begin(b,ssrc,timestamp,now,false) else if b.ssrc!=ssrc then jb_begin(b,ssrc,timestamp,now,true) else b in
+    let reach=b.capacity*b.frame in
+    let ref=if b.playing then b.position else (if vec_len(b.held)>0 then jb_get(b.held,jb_oldest(b.held)).timestamp else timestamp) in
+    let distance=jb_diff(timestamp,ref) in
+    ; A jump further than the buffer can hold, either way: the stream restarted.
+    if distance>reach || distance< -reach then (let fresh=jb_begin(b,ssrc,timestamp,now,true) in jb_keep(jb_measure(fresh,timestamp,now),timestamp,marker,payload,now)) else
+    let b=jb_measure(b,timestamp,now) in
+    if b.playing && distance<0 then b with { late=b.late+1 } else jb_keep(b,timestamp,marker,payload,now)
+
+private fn jb_quiet(move b:Jitter,kind:i64) -> JitterFrame = JitterFrame { state=b,kind=kind,timestamp=b.position,marker=false,payload="",ahead="" }
+; How long after the fastest recent packet would have delivered it the frame
+; at timestamp is being played, in ms: the delay the buffer is adding now.
+private fn jb_delay(borrow b:Jitter,timestamp:i64,now:i64) -> i64
+  = now-b.least-jb_ms(b.clock,b.anchor_long+jb_diff(timestamp,b.anchor))
+; Starts playout when the oldest held frame has been delayed as long as wanted,
+; or when the held frames already span that much.
+private fn jb_start(move b:Jitter,now:i64) -> Jitter
+  = if b.playing || vec_len(b.held)==0 then b else
+    let oldest=jb_get(b.held,jb_oldest(b.held)).timestamp in
+    let span=jb_reach(b.held,oldest,true)+b.frame in
+    if jb_delay(b,oldest,now)>=b.target || span>=jb_units(b.clock,b.target) then b with { playing=true,position=oldest,over=0,empty=0 } else b
+; Shortens the delay by one frame when it has been too long for a while.
+private fn jb_shrink(move b:Jitter,now:i64) -> Jitter
+  = let delay=jb_delay(b,b.position,now) in let frame=jb_ms(b.clock,b.frame) in
+    let over=if delay>b.target+2*frame+1 then b.over+1 else 0 in
+    ; Far too long (more than twice the wanted delay and four frames, as after
+    ; a stalled network delivers a burst): after four pops, then every other pop.
+    let far=delay>2*b.target+4*frame+1 in
+    if !(over>=50 || (far && over>=4)) || vec_len(b.held)<2 then b with { over=over } else
+    let position=jb_wrap(b.position+b.frame) in
+    b with { held=jb_trim(b.held,position),position=position,over=if far then 2 else 40,skipped=b.skipped+1 }
+; The frame to play now. Call it once for each frame of output, at the pace of
+; the output. Carry on with the state it gives.
+fn jitter_pop(move buffer:Jitter,now:i64) -> JitterFrame
+  = if !buffer.ok || !buffer.started || now<buffer.last_now then jb_quiet(buffer,0) else
+    let b=jb_start(buffer with { last_now=now },now) in
+    if !b.playing then jb_quiet(b,0) else
+    let b=jb_shrink(b,now) in let slot=jb_slot(b.held,b.position,b.frame) in
+    if slot>=0 then (
+      let frame=jb_get(b.held,slot) in
+      let moved=b with { held=jb_remove(b.held,slot),position=jb_wrap(frame.timestamp+b.frame),played=b.played+1,empty=0 } in
+      JitterFrame { state=moved,kind=1,timestamp=frame.timestamp,marker=frame.marker,payload=frame.payload,ahead="" }) else
+    let none=vec_len(b.held)==0 in let empty=if none then b.empty+1 else 0 in
+    ; Nothing has come for a long time: stop, and fill again when the stream resumes.
+    let pause=if b.target>200 then b.target else 200 in
+    if empty*b.frame>jb_units(b.clock,pause) then jb_quiet(b with { playing=false,empty=0,over=0 },0) else
+    ; The frame is not here. Played sooner than wanted: wait for it, which
+    ; lengthens the delay by one frame. Otherwise move on: with later frames
+    ; held it is lost; with none held nothing is known about it yet.
+    let after=jb_wrap(b.position+b.frame) in
+    if jb_delay(b,b.position,now)<b.target then jb_quiet(b with { empty=empty,underruns=b.underruns+1 },3) else
+    if none then jb_quiet(b with { position=after,empty=empty,underruns=b.underruns+1 },3) else
+    let following=jb_slot(b.held,after,b.frame) in let ahead=if following>=0 then jb_get(b.held,following).payload else "" in
+    JitterFrame { state=b with { position=after,lost=b.lost+1,empty=empty },kind=2,timestamp=b.position,marker=false,payload="",ahead=ahead }
+
+; The delay the buffer is aiming for, in milliseconds.
+fn jitter_target(borrow buffer:Jitter) -> i64 = buffer.target
+; The audio held now, in milliseconds: from the playout position to the end of the newest frame.
+fn jitter_depth(borrow buffer:Jitter) -> i64
+  = if vec_len(buffer.held)==0 then 0 else
+    let ref=if buffer.playing then buffer.position else jb_get(buffer.held,jb_oldest(buffer.held)).timestamp in
+    jb_ms(buffer.clock,jb_reach(buffer.held,ref,true)+buffer.frame)
+fn jitter_playing(borrow buffer:Jitter) -> bool = buffer.playing
+fn jitter_stats(borrow buffer:Jitter) -> JitterStats
+  = JitterStats { received=buffer.received,played=buffer.played,lost=buffer.lost,late=buffer.late,duplicate=buffer.duplicate,
+      underruns=buffer.underruns,skipped=buffer.skipped,dropped=buffer.dropped,resets=buffer.resets }

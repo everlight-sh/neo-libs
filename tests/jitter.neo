@@ -1,0 +1,42 @@
+import "pkg:rtp" as rtp
+import "std:strings"
+import "std:numbers"
+import "std:io"
+; jitter < script: drives the adaptive jitter buffer of the rtp package.
+; Script lines, fields split by spaces:
+;   new CLOCK FRAME FLOOR CEILING
+;   push NOW SSRC TIMESTAMP MARKER BYTE LENGTH   (a payload of LENGTH bytes, each BYTE, sent as an RTP
+;                packet through rtp_parse and rtp_jitter_push; "raw" with the same fields calls jitter_push)
+;   pop NOW      prints: KIND TIMESTAMP MARKER FIRST LENGTH AHEAD TARGET DEPTH
+;                (FIRST and AHEAD: the first byte of the payload and of the frame after a lost one, -1 when empty)
+;   stats        prints: ready received played lost late duplicate underruns skipped dropped resets
+type Run = { buffer:rtp::Jitter,at:i64 }
+private fn piece(text:Arr u8 n,k:i64) -> Arr u8 _
+  = let start=loop(i=0,seen=0) while i<n && seen<k next(i+1,if str_byte(text,i)==32 then seen+1 else seen) yield i in
+    let stop=loop(i=start) while i<n && str_byte(text,i)!=32 next(i+1) yield i in str_slice(text,start,stop)
+private fn number(text:Arr u8 n,k:i64) -> i64 = int_parse(piece(text,k)).value
+private fn first(bytes:Arr u8 n) -> i64 = if n>0 then str_byte(bytes,0) else -1
+effect(fs) fn step(run:Run,line:Arr u8 n) -> rtp::Jitter
+  = let command=piece(line,0) in
+    if str_equal(command,"new") then rtp::jitter_new(number(line,1),number(line,2),number(line,3),number(line,4)) else
+    if str_equal(command,"push") || str_equal(command,"raw") then
+      (let size=number(line,6) in let byte=number(line,5) in let payload=arr(i in 0..(if size>0 then size else 0)) u8(byte) in
+       let ssrc=number(line,2) in let ts=number(line,3) in let marker=number(line,4)!=0 in
+       if str_equal(command,"raw") then rtp::jitter_push(run.buffer,ssrc,ts,marker,payload,number(line,1)) else
+       let head=arr(i in 0..12) u8(if i==0 then 128 else if i==1 then (if marker then 128 else 0) else if i<4 then 0 else
+         if i<8 then bit_and(shift_right(ts,8*(7-i)),255) else bit_and(shift_right(ssrc,8*(11-i)),255)) in
+       rtp::rtp_jitter_push(run.buffer,rtp::rtp_parse(concat(head,payload)),number(line,1))) else
+    if str_equal(command,"pop") then
+      (let f=rtp::jitter_pop(run.buffer,number(line,1)) in
+       let out=print_out(concat(int_text(f.kind)," ",int_text(f.timestamp)," ",if f.marker then "1" else "0"," ",int_text(first(f.payload))," ",int_text(len(f.payload))," ",
+         int_text(first(f.ahead))," ",int_text(rtp::jitter_target(f.state))," ",int_text(rtp::jitter_depth(f.state)),"\n")) in f.state) else
+    if str_equal(command,"stats") then
+      (let s=rtp::jitter_stats(run.buffer) in
+       let out=print_out(concat(if rtp::jitter_ready(run.buffer) then "ready" else "refused"," ",int_text(s.received)," ",int_text(s.played)," ",int_text(s.lost)," ",int_text(s.late)," ",
+         int_text(s.duplicate)," ",int_text(s.underruns)," ",int_text(s.skipped)," ",int_text(s.dropped)," ",int_text(s.resets),"\n")) in run.buffer) else run.buffer
+private fn line_end(text:Arr u8 n,from:i64) -> i64 = loop(i=from) while i<n && str_byte(text,i)!=10 next(i+1) yield i
+effect(fs) fn turn(run:Run,script:Arr u8 n) -> Run
+  = let stop=line_end(script,run.at) in Run { buffer=step(run,str_slice(script,run.at,stop)),at=stop+1 }
+effect(fs,env) fn main() -> unit
+  = let script=file_read(0,67108864) in check script.ok in
+    let done=loop(run=Run { buffer=rtp::jitter_new(8000,160,20,400),at=0 }) while run.at<len(script.value) next(turn(run,script.value)) yield run in noop()

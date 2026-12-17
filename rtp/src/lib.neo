@@ -1,6 +1,7 @@
 import "std:strings"
 import "std:vec"
 import "std:errors"
+import "jitter.neo"
 
 ; RFC 3550 packet framing and a bounded reordering window. This
 ; library does not authenticate packets: SRTP authentication must precede use.
@@ -58,6 +59,9 @@ fn rtp_order_push(move state:RTPOrder,packet:RTPPacket,now:i64) -> RTPRelease
     if distance<0 || rtp_slot(s.pending,packet.sequence)>=0 then RTPRelease { state=s with { late=s.late+1,last_now=now },packets=vec_empty::<RTPPacket>(),ok=true } else
     let s=if distance>128 then s with { lost=s.lost+distance,pending=vec_empty::<RTPPacket>(),next_sequence=packet.sequence,waiting= -1 } else s in
     let pending=vec_push(s.pending,packet) in rtp_order_tick(s with { pending=pending },now,vec_len(pending)>=8)
+; A parsed packet into the adaptive jitter buffer of jitter.neo.
+fn rtp_jitter_push(move buffer:Jitter,packet:RTPPacket,now:i64) -> Jitter
+  = if !packet.ok then buffer else jitter_push(buffer,packet.ssrc,packet.timestamp,packet.marker,packet.payload,now)
 fn rtp_order_lost(state:RTPOrder) -> i64 = state.lost
 fn rtp_order_late(state:RTPOrder) -> i64 = state.late
 ; DTMF as RTP events (RFC 4733): the telephone-event payload. Events 0-9 are the

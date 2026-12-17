@@ -100,13 +100,15 @@
     {
       "id": "audio-g711-rtp",
       "status": "implemented-profile",
-      "profile": "PCM, G.711, G.722, selected resampling rates and RTP reorder. No device driver",
+      "profile": "PCM, G.711, G.722, selected resampling rates, RTP reorder and an adaptive jitter buffer for fixed-length frames (simulated networks only). No device driver",
       "sources": [
         "audio/src/lib.neo",
-        "rtp/src/lib.neo"
+        "rtp/src/lib.neo",
+        "rtp/src/jitter.neo"
       ],
       "tests": [
-        "tests/test_media.py"
+        "tests/test_media.py",
+        "tests/test_jitter.py"
       ]
     },
     {

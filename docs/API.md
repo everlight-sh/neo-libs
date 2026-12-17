@@ -190,6 +190,51 @@ and discontinuity reset beyond 128 packets. Duplicate/late/lost accounting
 matches traces recorded from a Go reference implementation, including sequence
 wraparound.
 
+### Adaptive jitter buffer
+
+`jitter_new(clock, frame, floor_ms, ceiling_ms)` makes a buffer for one stream
+of fixed-length frames: `clock` is the RTP clock rate, `frame` the frame length
+in timestamp units (160 for 20 ms of G.711, 960 for 20 ms of Opus). Check
+`jitter_ready`. The network side calls `jitter_push(buffer, ssrc, timestamp,
+marker, payload, now_ms)` for each arrival, or `rtp_jitter_push(buffer, packet,
+now_ms)` with a parsed packet. The playout side calls `jitter_pop(buffer,
+now_ms)` once for every frame of output and carries on with `frame.state`.
+
+| `frame.kind` | Meaning | What to do |
+|---|---|---|
+| 0 | Nothing to play: filling, or the stream paused | Output silence |
+| 1 | A frame: `payload`, `timestamp`, `marker` | Decode it |
+| 2 | The frame is lost and later ones are held; `ahead` is the next frame's payload when it is there | Conceal one frame, or recover it from `ahead` (Opus in-band FEC) |
+| 3 | Nothing to play yet: the buffer is waiting or empty | Conceal one frame |
+
+The wanted delay is the network delay that 15 of 16 of the last 256 packets
+stayed under, measured against the fastest of them, plus one frame, between
+the floor and the ceiling. When a frame is missing and the buffer is playing
+sooner than wanted, it waits, which lengthens the delay by a frame; when the
+delay has been more than two frames too long for fifty pops it drops one frame
+every ten pops, faster after a burst. `jitter_target`, `jitter_depth`,
+`jitter_playing` and `jitter_stats` report its state.
+
+Measured with simulated networks, 20 ms G.711 frames, a 20 ms floor, 50 s each
+after a 10 s start:
+
+| Network delay over its minimum | Wanted delay | Wait in the buffer, median / 95% | Frames concealed |
+|---|---|---|---|
+| None | 20 ms | 7 / 7 ms | 0% |
+| Uniform 0 to 40 ms | 56 to 59 ms | 26 / 45 ms | 0% |
+| Uniform 0 to 80 ms | 91 to 97 ms | 47 / 82 ms | 0% |
+| Uniform 0 to 200 ms | 202 to 212 ms | 109 / 198 ms | 0% |
+| 0 to 20 ms, with a 250 ms stall every 3 s | 39 to 129 ms | 100 / 126 ms | 5.0% |
+| Uniform 0 to 40 ms, 2% of packets lost | 55 to 59 ms | 46 / 65 ms | 1.9% |
+
+A push and a pop together take under 6 µs on one x86-64 core. Limits: one
+stream (a new SSRC, or a timestamp jump further than the buffer holds, starts
+over), one frame length for the life of the buffer, frames up to 120 ms, a
+ceiling up to 2,000 ms. The buffer drops or repeats whole frames; it does no
+time-stretching. A stall that hits more than one packet in sixteen raises the
+delay; a rarer one is given up, as in the fifth row. Tested only against
+simulated networks, not against recorded traces of a real one.
+
 `opus_packet` parses all four RFC 6716 frame packing modes, CBR/VBR, padding and
 frame spans. It limits a packet to 48 frames and 120 ms, and a frame to 1,275
 bytes. This validates encoded packet structure only. No audio is synthesized.

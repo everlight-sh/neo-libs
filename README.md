@@ -54,7 +54,7 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | [`jwt`](jwt/README.md) | Native RS256/JWKS signature and OIDC code-flow ID-token validation | RSA 2048–4096/e65537 only; no signing, discovery or encrypted JWT |
 | [`oauth2`](oauth2/README.md) | Authorization code, PKCE S256, bound state, OIDC ID token and userinfo, same-origin discovery and token refresh | Caller owns trusted HTTPS transport, credential storage and provider integration |
 | `audio` | PCM16 and G.711 μ-law/A-law, G.722 at 64 kbit/s (bit-exact with a Go reference), resampling between 8, 16, 24 and 48 kHz, frame voice detection, duration/rate and voiced-sample checks, fixed mono Opus SILK and [streaming MP3](docs/MP3.md) with mono, stereo, CBR and VBR | Only the profiles in [the codec notes](docs/NEXT.md) |
-| `rtp` | RTP framing, a bounded reorder/loss policy checked against traces recorded from a Go reference implementation, and telephone events (RFC 4733 DTMF) | One source per queue; authenticate before admitting packets |
+| `rtp` | RTP framing, a bounded reorder/loss policy checked against traces recorded from a Go reference implementation, an [adaptive jitter buffer](docs/API.md#adaptive-jitter-buffer) for fixed-length audio frames, and telephone events (RFC 4733 DTMF) | One source per queue; authenticate before admitting packets. The jitter buffer drops or repeats whole frames and is tested against simulated networks only |
 | `opus-packet` | RFC 6716 TOC/frame packing validation and sample counts | Framing only |
 | [`opus`](opus/README.md) | Single-stream fixed-point SILK, hybrid and CELT encoding and decoding, mono/stereo, PLC, FEC and DTX | PCM16 at five supported rates. No container, surround or DRED |
 | `stun` | Binding request, short-term and long-term integrity, fingerprint, IPv4 XOR addresses, any attribute read or written, error codes | IPv4 only; see `ice` and `turn` for the protocols built on it |
@@ -72,7 +72,7 @@ See [API/profile notes](docs/API.md) and the [readiness matrix](docs/readiness.j
 
 ## Using a package
 
-With Neo 0.2.25, select a package from the v0.9.0 snapshot in your
+With Neo 0.2.27, select a package from the v0.10.0 snapshot in your
 application’s `neo.toml`. The tag identifies the collection. Each package
 has its own version.
 
@@ -82,7 +82,7 @@ name="my-app"
 version="0.1.0"
 entry="src/main.neo"
 [dependencies]
-websocket={registry="https://github.com/everlight-sh/neo-libs.git",tag="v0.9.0",version="0.1.0"}
+websocket={registry="https://github.com/everlight-sh/neo-libs.git",tag="v0.10.0",version="0.1.0"}
 ```
 
 Run `neo pkg fetch` to download the snapshot, then `neo pkg lock` and
@@ -120,7 +120,7 @@ are experimental and have not had an independent security audit.
 
 ## Build and test
 
-Run from this directory using Neo 0.2.25.
+Run from this directory using Neo 0.2.27.
 It includes the record ownership correction needed for the WebRTC tests.
 The released v0.4.0 source remains available for Neo 0.2.21.
 
