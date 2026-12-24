@@ -48,4 +48,6 @@ Not covered: listing a bucket, uploads in parts, streaming (files are held in
 memory, 64 MiB at most unless `storage_with_limit` allows up to 1 GiB), and
 addresses with the bucket in the host name.
 The tests use a small service that checks signatures with its own code, and
-Bun's S3 client. They have not been run against a hosted service.
+Bun's S3 client. `tests/storage_service.py` runs against a real service named by
+the same variables; it passes with Garage 1.0.1 and SeaweedFS. Amazon S3 and
+Cloudflare R2 themselves have not been tried.
