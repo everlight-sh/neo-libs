@@ -1,0 +1,16 @@
+import "../storage/src/lib.neo"
+; storage put NAME TYPE FILE | get NAME | delete NAME | link METHOD NAME SECONDS NOW |
+; check METHOD NAME EXPIRES SIGNATURE NOW, on the storage the environment names.
+effect fn done(result:IntResult) -> unit
+  = if result.ok then noop() else let shown=print_error(concat(int_text(result.error.code)," ",result.error.message,"\n")) in process_exit(1)
+fn number(text:Arr u8 _) -> i64 = int_parse(text).value
+effect fn main() -> unit
+  = let store=storage_open(env_get("FOLDER").value,env_get("KEY").value) in
+    let store=if env_get("LIMIT").present then storage_with_limit(store,number(env_get("LIMIT").value)) else store in
+    let op=cli_arg(1).value in let a=cli_arg(2).value in let b=cli_arg(3).value in
+    if len(storage_problem(store))>0 then done(int_error(1,storage_problem(store),0))
+    else if str_equal(op,"put") then done(storage_put(store,a,fs_read(cli_arg(4).value).value,b))
+    else if str_equal(op,"get") then (let got=storage_get(store,a) in if got.ok then let shown=print_out(got.value) in noop() else done(int_error(got.error.code,got.error.message,0)))
+    else if str_equal(op,"delete") then done(storage_delete(store,a))
+    else if str_equal(op,"link") then (let shown=print_out(storage_link(store,a,b,number(cli_arg(4).value),number(cli_arg(5).value))) in noop())
+    else let shown=print_out(if storage_link_valid(store,a,b,cli_arg(4).value,cli_arg(5).value,number(cli_arg(6).value)) then "yes" else "no") in noop()

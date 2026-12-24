@@ -1,0 +1,171 @@
+import "std:http_fetch"
+import "std:sha256"
+import "std:url"
+import "std:datetime"
+import "std:fs"
+import "std:time"
+import "std:io"
+
+; Files under a name, such as "photos/7/cat.jpg", in an S3-compatible service
+; or in a folder of this computer. An application uses the same calls for both.
+;
+;   let files=storage_open("data/files") in
+;   let saved=storage_put(files,"photos/cat.jpg",bytes,"image/jpeg") in
+;   let link=storage_link(files,"GET","photos/cat.jpg",600,now) in ...
+;
+; Requests are signed with AWS Signature Version 4 and address the bucket in
+; the path (ENDPOINT/BUCKET/NAME), which Amazon S3, Cloudflare R2, MinIO and
+; others accept. A file is sent and received whole, in memory.
+sealed type Storage = { folder:Arr u8 _,endpoint:Arr u8 _,host:Arr u8 _,region:Arr u8 _,bucket:Arr u8 _,access:Arr u8 _,secret:Arr u8 _,limit:i64,error:Arr u8 _ }
+private fn storage_broken(message:Arr u8 _) -> Storage
+  = Storage { folder="",endpoint="",host="",region="",bucket="",access="",secret="",limit=0,error=message }
+; Files up to limit bytes, 64 MiB unless changed with storage_with_limit.
+private fn storage_default_limit() -> i64 = 67108864
+fn storage_with_limit(store:Storage,limit:i64) -> Storage = if limit<1 || limit>1073741824 then storage_broken("the limit is 1 byte to 1 GiB") else store with { limit=limit }
+
+; endpoint is an address such as "https://s3.eu-west-3.amazonaws.com", without
+; a path. Plain http is accepted only for this computer.
+fn storage_s3(endpoint:Arr u8 _,region:Arr u8 _,bucket:Arr u8 _,access:Arr u8 _,secret:Arr u8 _) -> Storage
+  = let url=http_url_parse(endpoint) in
+    if !url.ok || !str_equal(url.path,"/") then storage_broken("the storage endpoint is not an address such as https://s3.eu-west-3.amazonaws.com") else
+    if !url.secure && !str_equal(url.host,"localhost") && !str_equal(url.host,"127.0.0.1") && !str_equal(url.host,"::1") then storage_broken("the storage endpoint must use https") else
+    if len(region)==0 || len(access)==0 || len(secret)==0 || !storage_name_valid(bucket) || str_find(bucket,"/").present then storage_broken("the storage region, bucket and keys must be set") else
+    let name=if str_find(url.host,":").present then concat("[",url.host,"]") else url.host in
+    let host=if url.port==(if url.secure then 443 else 80) then name else concat(name,":",int_text(url.port)) in
+    Storage { folder="",endpoint=concat(if url.secure then "https://" else "http://",host),host=host,region=region,bucket=bucket,access=access,secret=secret,limit=storage_default_limit(),error="" }
+; Files in a folder, which the first one makes. key signs temporary links: at
+; least 32 bytes, the same in every process of the application, or "" for none.
+fn storage_folder(path:Arr u8 _,key:Arr u8 _) -> Storage
+  = if len(path)==0 then storage_broken("the storage folder must be set") else if len(key)>0 && len(key)<32 then storage_broken("the key for links needs at least 32 bytes") else
+    storage_broken("") with { folder=path,secret=key,limit=storage_default_limit() }
+; The service that the environment names: S3_BUCKET, S3_ENDPOINT, S3_REGION
+; ("auto" when unset), S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY. Without
+; S3_BUCKET, folder on this computer, with key as in storage_folder.
+effect(env) fn storage_open(folder:Arr u8 _,key:Arr u8 _) -> Storage
+  = let bucket=env_get("S3_BUCKET") in if !bucket.present || len(bucket.value)==0 then storage_folder(folder,key) else
+    let region=env_get("S3_REGION").value in
+    storage_s3(env_get("S3_ENDPOINT").value,if len(region)>0 then region else "auto",bucket.value,env_get("S3_ACCESS_KEY_ID").value,env_get("S3_SECRET_ACCESS_KEY").value)
+; Why the storage cannot be used, or "": check it when the application starts.
+fn storage_problem(store:Storage) -> Arr u8 _ = store.error
+
+; ---- names
+
+; 1 to 1024 bytes of UTF-8 in parts between "/". Refused are empty parts, "."
+; and "..", backslashes and control characters, in every kind of storage.
+fn storage_name_valid(name:Arr u8 n) -> bool
+  = n>0 && n<=1024 && utf8_valid(name) &&
+    (loop(i=0,start=0,ok=true) while ok && i<=n
+      next(i+1,if i==n || str_byte(name,i)==47 then i+1 else start,
+        if i==n || str_byte(name,i)==47 then (let part=str_slice(name,start,i) in len(part)>0 && !str_equal(part,".") && !str_equal(part,".."))
+        else str_byte(name,i)>=32 && str_byte(name,i)!=127 && str_byte(name,i)!=92) yield ok)
+private fn storage_encoded(name:Arr u8 n) -> Arr u8 _
+  = loop(at=0,out="") while at<=n
+      next(let slash=str_find(str_slice(name,at,n),"/") in if slash.present then at+slash.value+1 else n+1,
+        let slash=str_find(str_slice(name,at,n),"/") in concat(out,url_encode(str_slice(name,at,if slash.present then at+slash.value else n),false),if slash.present then "/" else "")) yield out
+
+; ---- signatures
+
+private fn storage_hex(bytes:Arr u8 n) -> Arr u8 _
+  = let digits="0123456789abcdef" in arr(i in 0..2*n) let c=i64(check i/2>=0 && i/2<n in bytes[i/2]) in u8(str_byte(digits,if i%2==0 then c/16 else c%16))
+; "20261224T161500Z" for a time in milliseconds.
+private fn storage_stamp(now:i64) -> Arr u8 _
+  = let text=rfc3339_format(now).value in
+    concat(str_slice(text,0,4),str_slice(text,5,7),str_slice(text,8,10),"T",str_slice(text,11,13),str_slice(text,14,16),str_slice(text,17,19),"Z")
+private fn storage_scope(store:Storage,stamp:Arr u8 _) -> Arr u8 _ = concat(str_slice(stamp,0,8),"/",store.region,"/s3/aws4_request")
+private fn storage_sign(store:Storage,stamp:Arr u8 _,canonical:Arr u8 _) -> Arr u8 _
+  = let day=hmac_sha256(concat("AWS4",store.secret),str_slice(stamp,0,8)) in
+    let key=hmac_sha256(hmac_sha256(hmac_sha256(day,store.region),"s3"),"aws4_request") in
+    storage_hex(hmac_sha256(key,concat("AWS4-HMAC-SHA256\n",stamp,"\n",storage_scope(store,stamp),"\n",storage_hex(sha256(canonical)))))
+private fn storage_path(store:Storage,name:Arr u8 _) -> Arr u8 _ = concat("/",store.bucket,"/",storage_encoded(name))
+private fn storage_headers(store:Storage,method:Arr u8 _,path:Arr u8 _,body:Arr u8 _,media:Arr u8 _,now:i64) -> Arr HttpHeader _
+  = let stamp=storage_stamp(now) in let digest=storage_hex(sha256(body)) in let typed=len(media)>0 in
+    let signed=concat(if typed then "content-type;" else "","host;x-amz-content-sha256;x-amz-date") in
+    let canonical=concat(concat(method,"\n",path,"\n\n",if typed then concat("content-type:",media,"\n") else "","host:",store.host,"\n"),
+      concat("x-amz-content-sha256:",digest,"\nx-amz-date:",stamp,"\n\n"),signed,"\n",digest) in
+    let authorization=concat("AWS4-HMAC-SHA256 Credential=",store.access,"/",storage_scope(store,stamp),concat(", SignedHeaders=",signed,", Signature=",storage_sign(store,stamp,canonical))) in
+    arr(i in 0..if typed then 4 else 3) if i==0 then HttpHeader { name="Authorization",value=authorization }
+      else if i==1 then HttpHeader { name="x-amz-content-sha256",value=digest } else if i==2 then HttpHeader { name="x-amz-date",value=stamp }
+      else HttpHeader { name="Content-Type",value=media }
+
+; ---- requests
+
+; Error codes: 2 no such file, 13 access refused, 22 invalid name or type,
+; 27 larger than the limit; others come from the network or the disk.
+private fn storage_failure(answer:HttpFetch) -> Error
+  = if !answer.ok then answer.error else
+    let code=if answer.status==404 then 2 else if answer.status==401 || answer.status==403 then 13 else 5 in
+    Error { code=code,message=concat("the storage service answered ",int_text(answer.status),storage_reason(answer.body)),position=0 }
+; The <Code> of an S3 error document.
+private fn storage_reason(body:Arr u8 n) -> Arr u8 _
+  = let start=str_find(body,"<Code>") in if !start.present then "" else
+    let rest=str_slice(body,start.value+6,n) in let end=str_find(rest,"</Code>") in
+    if !end.present || end.value>64 then "" else concat(" (",str_slice(rest,0,end.value),")")
+; Asking twice does no harm for these three methods, so a failure of the
+; network or the service (5xx) is tried again twice, after a short pause.
+private effect(fs,net,time,process) fn storage_ask(store:Storage,method:Arr u8 _,name:Arr u8 _,body:Arr u8 _,media:Arr u8 _) -> HttpFetch
+  = loop(answer=storage_ask_once(store,method,name,body,media),tries=1) while tries<3 && (!answer.ok && answer.error.code!=22 && answer.error.code!=27 || answer.ok && answer.status>=500)
+      next(let paused=sleep_ms(200*tries) in storage_ask_once(store,method,name,body,media),tries+1) yield answer
+private effect(fs,net,time,process) fn storage_ask_once(store:Storage,method:Arr u8 _,name:Arr u8 _,body:Arr u8 _,media:Arr u8 _) -> HttpFetch
+  = let path=storage_path(store,name) in let none=arr(i in 0..0) x509_parse("") in
+    ; A redirect would carry the signature to another host, which refuses it.
+    let options=http_fetch_options() with { timeout=120000,limit=store.limit,redirects=0,decode=false } in
+    using arena=new_arena(16) in
+    http_fetch(arena,method,concat(store.endpoint,path),body,storage_headers(store,method,path,body,media,time_unix_ms().value),none,options)
+private fn storage_refused(store:Storage,name:Arr u8 _) -> Arr u8 _
+  = if len(store.error)>0 then store.error else if !storage_name_valid(name) then "invalid file name" else ""
+private fn storage_media_valid(media:Arr u8 n) -> bool
+  = n<=255 && (loop(i=0,ok=true) while ok && i<n next(i+1,str_byte(media,i)>=32 && str_byte(media,i)<127) yield ok) && str_equal(str_trim(media),media)
+
+; Saves bytes under name; a file of that name is replaced as a whole. media is
+; the type the service sends with it, such as "image/jpeg", or "".
+effect(fs,net,time,process) fn storage_put(store:Storage,name:Arr u8 _,bytes:Arr u8 _,media:Arr u8 _) -> IntResult
+  = let refused=storage_refused(store,name) in if len(refused)>0 then int_error(22,refused,0) else
+    if !storage_media_valid(media) then int_error(22,"invalid media type",0) else if len(bytes)>store.limit then int_error(27,"the file is larger than the storage limit",0) else
+    if len(store.folder)>0 then storage_folder_put(store,name,bytes) else
+    let answer=storage_ask(store,"PUT",name,bytes,media) in if answer.ok && answer.status==200 then int_ok(0) else
+    let error=storage_failure(answer) in int_error(error.code,error.message,0)
+effect(fs,net,time,process) fn storage_get(store:Storage,name:Arr u8 _) -> BytesResult
+  = let refused=storage_refused(store,name) in if len(refused)>0 then bytes_error(22,refused,0) else
+    if len(store.folder)>0 then (
+      let path=concat(store.folder,"/",name) in let info=fs_stat(path,true) in
+      if !info.ok then bytes_error(info.error.code,"no such file",0) else if info.size>store.limit then bytes_error(27,"the file is larger than the storage limit",0) else fs_read(path)) else
+    let answer=storage_ask(store,"GET",name,"","") in if answer.ok && answer.status==200 then bytes_ok(answer.body) else
+    let error=storage_failure(answer) in bytes_error(error.code,error.message,0)
+; Deleting a file that does not exist succeeds, as in S3.
+effect(fs,net,time,process) fn storage_delete(store:Storage,name:Arr u8 _) -> IntResult
+  = let refused=storage_refused(store,name) in if len(refused)>0 then int_error(22,refused,0) else
+    if len(store.folder)>0 then (let gone=fs_remove(concat(store.folder,"/",name)) in if gone.ok || gone.error.code==2 then int_ok(0) else gone) else
+    let answer=storage_ask(store,"DELETE",name,"","") in if answer.ok && (answer.status==204 || answer.status==200 || answer.status==404) then int_ok(0) else
+    let error=storage_failure(answer) in int_error(error.code,error.message,0)
+private effect(fs,process) fn storage_folder_put(store:Storage,name:Arr u8 _,bytes:Arr u8 _) -> IntResult
+  = let path=concat(store.folder,"/",name) in
+    let made=loop(i=1,error=0) while error==0 && i<len(path) next(i+1,if str_byte(path,i)!=47 then 0 else
+      let folder=fs_mkdir(str_slice(path,0,i)) in if folder.ok || folder.error.code==17 then 0 else folder.error.code) yield error in
+    if made!=0 then int_error(made,"the folder cannot be made",0) else fs_atomic_replace(path,bytes)
+
+; ---- temporary links
+
+; An address with which anyone can read (GET) or upload (PUT) one file, for
+; seconds from now (milliseconds): at most seven days. Empty when the name,
+; method, time or storage is invalid.
+;
+; A link to a service goes straight to it, so the file does not pass through
+; the application. A link to a folder is "/files/NAME?expires=..&signature=..":
+; the application answers it, after storage_link_valid.
+fn storage_link(store:Storage,method:Arr u8 _,name:Arr u8 _,seconds:i64,now:i64) -> Arr u8 _
+  = if len(storage_refused(store,name))>0 || !str_equal(method,"GET") && !str_equal(method,"PUT") || seconds<1 || seconds>604800 || now<=0 then "" else
+    if len(store.folder)>0 then (
+      if len(store.secret)==0 then "" else let expires=int_text(now/1000+seconds) in
+      concat("/files/",storage_encoded(name),"?expires=",expires,"&signature=",storage_folder_signature(store,method,name,expires))) else
+    let stamp=storage_stamp(now) in let path=storage_path(store,name) in
+    let query=concat(concat("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=",url_encode(concat(store.access,"/",storage_scope(store,stamp)),false)),
+      "&X-Amz-Date=",stamp,"&X-Amz-Expires=",int_text(seconds),"&X-Amz-SignedHeaders=host") in
+    let canonical=concat(concat(method,"\n",path,"\n",query),"\nhost:",store.host,"\n\nhost\nUNSIGNED-PAYLOAD") in
+    concat(concat(store.endpoint,path,"?",query),"&X-Amz-Signature=",storage_sign(store,stamp,canonical))
+private fn storage_folder_signature(store:Storage,method:Arr u8 _,name:Arr u8 _,expires:Arr u8 _) -> Arr u8 _
+  = storage_hex(hmac_sha256(store.secret,concat("neo-storage\n",method,"\n",name,"\n",expires)))
+; Whether a request for a folder's link may be answered. name is the decoded
+; path after "/files/"; expires and signature come from the query.
+fn storage_link_valid(store:Storage,method:Arr u8 _,name:Arr u8 _,expires:Arr u8 _,signature:Arr u8 _,now:i64) -> bool
+  = let until=int_parse(expires) in len(store.folder)>0 && len(store.secret)>=32 && storage_name_valid(name) && until.ok && now>0 && now/1000<until.value &&
+    str_equal(int_text(until.value),expires) && crypto_equal(signature,storage_folder_signature(store,method,name,expires))
