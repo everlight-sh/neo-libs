@@ -48,7 +48,11 @@ effect(fs,process) fn web_session_revoke(directory:Arr u8 n,subject:Arr u8 m,now
 ; any other read error or an invalid directory fails closed.
 effect(fs) fn web_session_current(session:WebSession,directory:Arr u8 n) -> WebSession
   = if !session.authenticated then session else if !io_path_valid(directory) then web_session_none() else
-    let raw=fs_read(session_revocation_path(directory,session.subject)) in
+    web_session_unrevoked(session,session_revocation_path(directory,session.subject))
+; The same for a caller that keeps the file's name, web_session_file.
+fn web_session_file(session:WebSession,directory:Arr u8 n) -> Arr u8 _ = session_revocation_path(directory,session.subject)
+effect(fs) fn web_session_unrevoked(session:WebSession,file:Arr u8 n) -> WebSession
+  = let raw=fs_read(file) in
     if !raw.ok then (if raw.error.code==2 then session else web_session_none()) else
     let after=int_parse(raw.value) in if !after.ok || session.issued<after.value then web_session_none() else session
 ; The request's verified session cookie, checked against the revocation directory.
