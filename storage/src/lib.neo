@@ -29,24 +29,34 @@ fn storage_s3(endpoint:Arr u8 _,region:Arr u8 _,bucket:Arr u8 _,access:Arr u8 _,
   = let url=http_url_parse(endpoint) in
     if !url.ok || !str_equal(url.path,"/") then storage_broken("the storage endpoint is not an address such as https://s3.eu-west-3.amazonaws.com") else
     if !url.secure && !str_equal(url.host,"localhost") && !str_equal(url.host,"127.0.0.1") && !str_equal(url.host,"::1") then storage_broken("the storage endpoint must use https") else
-    if len(region)==0 || len(access)==0 || len(secret)==0 || !storage_name_valid(bucket) || str_find(bucket,"/").present then storage_broken("the storage region, bucket and keys must be set") else
+    if len(region)==0 || len(bucket)==0 || len(access)==0 || len(secret)==0 then storage_broken("the storage region, bucket and keys must be set") else
+    if !storage_word(bucket) || str_equal(bucket,".") || str_equal(bucket,"..") then storage_broken("the bucket's name may hold letters, digits, \"-\", \".\" and \"_\"") else
+    if !storage_word(region) || !http_field_value(access) || str_find(access," ").present || str_find(access,"/").present || str_find(access,",").present then storage_broken("the storage region or access key is not valid") else
     let name=if str_find(url.host,":").present then concat("[",url.host,"]") else url.host in
     let host=if url.port==(if url.secure then 443 else 80) then name else concat(name,":",int_text(url.port)) in
     Storage { folder="",endpoint=concat(if url.secure then "https://" else "http://",host),host=host,region=region,bucket=bucket,access=access,secret=secret,limit=storage_default_limit(),error="" }
+private fn storage_word(text:Arr u8 n) -> bool
+  = n>0 && n<=255 && loop(i=0,ok=true) while ok && i<n next(i+1,let c=str_byte(text,i) in url_unreserved(c) && c!=126) yield ok
 ; Files in a folder, which the first one makes. key signs temporary links: at
 ; least 32 bytes, the same in every process of the application, or "" for none.
 fn storage_folder(path:Arr u8 _,key:Arr u8 _) -> Storage
   = if len(path)==0 then storage_broken("the storage folder must be set") else if len(key)>0 && len(key)<32 then storage_broken("the key for links needs at least 32 bytes") else
-    storage_broken("") with { folder=path,secret=key,limit=storage_default_limit() }
+    if str_find(path,"\0").present then storage_broken("the storage folder is not a valid path") else storage_broken("") with { folder=path,secret=key,limit=storage_default_limit() }
 ; The service that the environment names: S3_BUCKET, S3_ENDPOINT, S3_REGION
 ; ("auto" when unset), S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY. Without
 ; S3_BUCKET, folder on this computer, with key as in storage_folder.
 effect(env) fn storage_open(folder:Arr u8 _,key:Arr u8 _) -> Storage
-  = let bucket=env_get("S3_BUCKET") in if !bucket.present || len(bucket.value)==0 then storage_folder(folder,key) else
-    let region=env_get("S3_REGION").value in
-    storage_s3(env_get("S3_ENDPOINT").value,if len(region)>0 then region else "auto",bucket.value,env_get("S3_ACCESS_KEY_ID").value,env_get("S3_SECRET_ACCESS_KEY").value)
+  = let bucket=storage_variable("S3_BUCKET") in if len(bucket)==0 then storage_folder(folder,key) else
+    let region=storage_variable("S3_REGION") in
+    storage_s3(storage_variable("S3_ENDPOINT"),if len(region)>0 then region else "auto",bucket,storage_variable("S3_ACCESS_KEY_ID"),storage_variable("S3_SECRET_ACCESS_KEY"))
+; Without the line end that a value copied from a file often has.
+private effect(env) fn storage_variable(name:Arr u8 _) -> Arr u8 _ = str_trim(env_get(name).value)
 ; Why the storage cannot be used, or "": check it when the application starts.
 fn storage_problem(store:Storage) -> Arr u8 _ = store.error
+; What the storage is, for a message: never a key.
+fn storage_describe(store:Storage) -> Arr u8 _
+  = if len(store.error)>0 then "no storage" else if len(store.folder)>0 then concat("the folder ",store.folder) else
+    concat("the bucket ",store.bucket," at ",store.endpoint)
 
 ; ---- names
 
@@ -58,6 +68,63 @@ fn storage_name_valid(name:Arr u8 n) -> bool
       next(i+1,if i==n || str_byte(name,i)==47 then i+1 else start,
         if i==n || str_byte(name,i)==47 then (let part=str_slice(name,start,i) in len(part)>0 && !str_equal(part,".") && !str_equal(part,".."))
         else str_byte(name,i)>=32 && str_byte(name,i)!=127 && str_byte(name,i)!=92) yield ok)
+; One part of a name from the name of an uploaded file, whatever it holds:
+; what follows its last "/" or "\", with letters, digits, "-", "_" and bytes
+; beyond ASCII as they are and other characters as "-", no "." in front, and at
+; most 100 bytes, the extension kept. "file" when nothing is left.
+;   storage_part("../../etc/my cat.JPG") is "my-cat.JPG"
+fn storage_part(filename:Arr u8 n) -> Arr u8 _
+  = let from=loop(i=0,at=0) while i<n next(i+1,if str_byte(filename,i)==47 || str_byte(filename,i)==92 then i+1 else at) yield at in
+    let from=loop(i=from) while str_byte(filename,i)==46 || str_byte(filename,i)==32 next(i+1) yield i in
+    let raw=str_slice(filename,from,n) in if len(raw)==0 || !utf8_valid(raw) then "file" else
+    let safe=arr(i in 0..len(raw)) let c=str_byte(raw,i) in if c>=128 || url_unreserved(c) && c!=126 then u8(c) else u8(45) in
+    let size=len(safe) in if size<=100 then safe else
+    let dot=storage_dot(safe) in let tail=if dot>0 && size-dot<=16 then str_slice(safe,dot,size) else "" in
+    ; Cut between characters, not inside one.
+    let end=loop(i=100-len(tail)) while i>0 && utf8_cont(str_byte(safe,i)) next(i-1) yield i in concat(str_slice(safe,0,end),tail)
+; One part of a name for any text, such as the name of a user, which could hold
+; "/" or be "..": 32 hexadecimal digits, always the same for the same text.
+fn storage_id(text:Arr u8 _) -> Arr u8 _ = str_slice(storage_hex(sha256(text)),0,32)
+; The place of the last "." in the last part of a name, or -1.
+private fn storage_dot(name:Arr u8 n) -> i64
+  = loop(i=n-1) while i>=0 && str_byte(name,i)!=46 && str_byte(name,i)!=47 next(i-1) yield if str_byte(name,i)==46 then i else -1
+; The media type that a name's extension stands for, or
+; "application/octet-stream".
+fn storage_media(name:Arr u8 n) -> Arr u8 _
+  = let dot=storage_dot(name) in let kinds=storage_kinds() in
+    let row=str_find(kinds,concat("\n",http_lower(if dot<0 || !storage_word(str_slice(name,dot+1,n)) then "bin" else str_slice(name,dot+1,n))," ")) in
+    if !row.present then "application/octet-stream" else
+    let start=str_find_from(kinds," ",row.value).value+1 in str_slice(kinds,start,str_find_from(kinds,"\n",start).value)
+private fn storage_kinds() -> Arr u8 _ = "
+jpg image/jpeg
+jpeg image/jpeg
+png image/png
+gif image/gif
+webp image/webp
+avif image/avif
+svg image/svg+xml
+pdf application/pdf
+txt text/plain; charset=utf-8
+csv text/csv; charset=utf-8
+md text/markdown; charset=utf-8
+html text/html; charset=utf-8
+htm text/html; charset=utf-8
+css text/css; charset=utf-8
+js text/javascript; charset=utf-8
+json application/json
+xml application/xml
+mp4 video/mp4
+webm video/webm
+mp3 audio/mpeg
+m4a audio/mp4
+wav audio/wav
+ogg audio/ogg
+zip application/zip
+gz application/gzip
+docx application/vnd.openxmlformats-officedocument.wordprocessingml.document
+xlsx application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+pptx application/vnd.openxmlformats-officedocument.presentationml.presentation
+"
 private fn storage_encoded(name:Arr u8 n) -> Arr u8 _
   = loop(at=0,out="") while at<=n
       next(let slash=str_find(str_slice(name,at,n),"/") in if slash.present then at+slash.value+1 else n+1,
@@ -77,10 +144,10 @@ private fn storage_sign(store:Storage,stamp:Arr u8 _,canonical:Arr u8 _) -> Arr 
     let key=hmac_sha256(hmac_sha256(hmac_sha256(day,store.region),"s3"),"aws4_request") in
     storage_hex(hmac_sha256(key,concat("AWS4-HMAC-SHA256\n",stamp,"\n",storage_scope(store,stamp),"\n",storage_hex(sha256(canonical)))))
 private fn storage_path(store:Storage,name:Arr u8 _) -> Arr u8 _ = concat("/",store.bucket,"/",storage_encoded(name))
-private fn storage_headers(store:Storage,method:Arr u8 _,path:Arr u8 _,body:Arr u8 _,media:Arr u8 _,now:i64) -> Arr HttpHeader _
+private fn storage_headers(store:Storage,method:Arr u8 _,path:Arr u8 _,query:Arr u8 _,body:Arr u8 _,media:Arr u8 _,now:i64) -> Arr HttpHeader _
   = let stamp=storage_stamp(now) in let digest=storage_hex(sha256(body)) in let typed=len(media)>0 in
     let signed=concat(if typed then "content-type;" else "","host;x-amz-content-sha256;x-amz-date") in
-    let canonical=concat(concat(method,"\n",path,"\n\n",if typed then concat("content-type:",media,"\n") else "","host:",store.host,"\n"),
+    let canonical=concat(concat(method,"\n",path,"\n",query,"\n",if typed then concat("content-type:",media,"\n") else "","host:",store.host,"\n"),
       concat("x-amz-content-sha256:",digest,"\nx-amz-date:",stamp,"\n\n"),signed,"\n",digest) in
     let authorization=concat("AWS4-HMAC-SHA256 Credential=",store.access,"/",storage_scope(store,stamp),concat(", SignedHeaders=",signed,", Signature=",storage_sign(store,stamp,canonical))) in
     arr(i in 0..if typed then 4 else 3) if i==0 then HttpHeader { name="Authorization",value=authorization }
@@ -92,29 +159,45 @@ private fn storage_headers(store:Storage,method:Arr u8 _,path:Arr u8 _,body:Arr 
 ; Error codes: 2 no such file, 13 access refused, 22 invalid name or type,
 ; 27 larger than the limit; others come from the network or the disk.
 private fn storage_failure(answer:HttpFetch) -> Error
-  = if !answer.ok then answer.error else
-    let code=if answer.status==404 then 2 else if answer.status==401 || answer.status==403 then 13 else 5 in
-    Error { code=code,message=concat("the storage service answered ",int_text(answer.status),storage_reason(answer.body)),position=0 }
+  = if !answer.ok then (if answer.error.code==22 || answer.error.code==27 then answer.error else answer.error with { message=concat("the request to the storage service failed: ",answer.error.message) }) else
+    let reason=storage_reason(answer.body) in let bucket=str_find(reason,"NoSuchBucket").present in
+    if answer.status==404 && !bucket then Error { code=2,message="no such file",position=0 } else
+    let code=if answer.status==401 || answer.status==403 then 13 else 5 in
+    Error { code=code,message=concat("the storage service answered ",int_text(answer.status),reason),position=0 }
 ; The <Code> of an S3 error document.
 private fn storage_reason(body:Arr u8 n) -> Arr u8 _
   = let start=str_find(body,"<Code>") in if !start.present then "" else
     let rest=str_slice(body,start.value+6,n) in let end=str_find(rest,"</Code>") in
     if !end.present || end.value>64 then "" else concat(" (",str_slice(rest,0,end.value),")")
-; Asking twice does no harm for these three methods, so a failure of the
-; network or the service (5xx) is tried again twice, after a short pause.
-private effect(fs,net,time,process) fn storage_ask(store:Storage,method:Arr u8 _,name:Arr u8 _,body:Arr u8 _,media:Arr u8 _) -> HttpFetch
-  = loop(answer=storage_ask_once(store,method,name,body,media),tries=1) while tries<3 && (!answer.ok && answer.error.code!=22 && answer.error.code!=27 || answer.ok && answer.status>=500)
-      next(let paused=sleep_ms(200*tries) in storage_ask_once(store,method,name,body,media),tries+1) yield answer
-private effect(fs,net,time,process) fn storage_ask_once(store:Storage,method:Arr u8 _,name:Arr u8 _,body:Arr u8 _,media:Arr u8 _) -> HttpFetch
-  = let path=storage_path(store,name) in let none=arr(i in 0..0) x509_parse("") in
+; Asking twice does no harm for these methods, so a failure of the network or
+; the service (5xx, or 429 for too many requests) is tried again twice, after a
+; short pause. A request that ran out of time (110) is not: it already waited.
+private effect(fs,net,time,process) fn storage_ask(store:Storage,method:Arr u8 _,path:Arr u8 _,query:Arr u8 _,body:Arr u8 _,media:Arr u8 _,limit:i64) -> HttpFetch
+  = loop(answer=storage_ask_once(store,method,path,query,body,media,limit),tries=1) while tries<3 && (if answer.ok then answer.status>=500 || answer.status==429 else answer.error.code!=22 && answer.error.code!=27 && answer.error.code!=110)
+      next(let paused=sleep_ms(200*tries) in storage_ask_once(store,method,path,query,body,media,limit),tries+1) yield answer
+private effect(fs,net,time,process) fn storage_ask_once(store:Storage,method:Arr u8 _,path:Arr u8 _,query:Arr u8 _,body:Arr u8 _,media:Arr u8 _,limit:i64) -> HttpFetch
+  = let none=arr(i in 0..0) x509_parse("") in
+    ; Two minutes, and a second more for each MiB beyond 64 that may be moved.
     ; A redirect would carry the signature to another host, which refuses it.
-    let options=http_fetch_options() with { timeout=120000,limit=store.limit,redirects=0,decode=false } in
+    let larger=(if len(body)>limit then len(body) else limit)/1048576-64 in
+    let options=http_fetch_options() with { timeout=120000+(if larger>0 then larger*1000 else 0),limit=limit,redirects=0,decode=false } in
     using arena=new_arena(16) in
-    http_fetch(arena,method,concat(store.endpoint,path),body,storage_headers(store,method,path,body,media,time_unix_ms().value),none,options)
+    http_fetch(arena,method,concat(store.endpoint,path,if len(query)>0 then concat("?",query) else ""),body,storage_headers(store,method,path,query,body,media,time_unix_ms().value),none,options)
+; What a system error means for a file. A file and a folder cannot have the same
+; name, unlike in a service.
+private fn storage_disk(code:i64) -> Error
+  = Error { code=code,position=0,message=if code==2 then "no such file" else if code==1 || code==13 then "the folder does not allow it" else if code==28 then "the disk is full" else
+      if code==30 then "the disk is read-only" else if code==36 || code==63 then "a part of the name is too long for this disk" else
+      if code==17 || code==20 || code==21 || code==39 || code==66 then "a folder has this name, or a file has the name of one of its folders" else concat("the disk reported error ",int_text(code)) }
+; Nothing can have this name: it is not there, a part of it is a file, or a
+; part is longer than the disk allows.
+private fn storage_absent(code:i64) -> bool = code==2 || code==20 || code==36 || code==63
 private fn storage_refused(store:Storage,name:Arr u8 _) -> Arr u8 _
   = if len(store.error)>0 then store.error else if !storage_name_valid(name) then "invalid file name" else ""
 private fn storage_media_valid(media:Arr u8 n) -> bool
-  = n<=255 && (loop(i=0,ok=true) while ok && i<n next(i+1,str_byte(media,i)>=32 && str_byte(media,i)<127) yield ok) && str_equal(str_trim(media),media)
+  = n<=255 && (loop(i=0,ok=true) while ok && i<n next(i+1,str_byte(media,i)>=32 && str_byte(media,i)<127) yield ok) && str_equal(str_trim(media),media) &&
+    ; A signature counts several spaces as one, but not every service does.
+    !str_find(media,"  ").present
 
 ; Saves bytes under name; a file of that name is replaced as a whole. media is
 ; the type the service sends with it, such as "image/jpeg", or "".
@@ -122,26 +205,169 @@ effect(fs,net,time,process) fn storage_put(store:Storage,name:Arr u8 _,bytes:Arr
   = let refused=storage_refused(store,name) in if len(refused)>0 then int_error(22,refused,0) else
     if !storage_media_valid(media) then int_error(22,"invalid media type",0) else if len(bytes)>store.limit then int_error(27,"the file is larger than the storage limit",0) else
     if len(store.folder)>0 then storage_folder_put(store,name,bytes) else
-    let answer=storage_ask(store,"PUT",name,bytes,media) in if answer.ok && answer.status==200 then int_ok(0) else
+    let answer=storage_ask(store,"PUT",storage_path(store,name),"",bytes,media,65536) in if answer.ok && answer.status==200 then int_ok(0) else
     let error=storage_failure(answer) in int_error(error.code,error.message,0)
 effect(fs,net,time,process) fn storage_get(store:Storage,name:Arr u8 _) -> BytesResult
   = let refused=storage_refused(store,name) in if len(refused)>0 then bytes_error(22,refused,0) else
     if len(store.folder)>0 then (
-      let path=concat(store.folder,"/",name) in let info=fs_stat(path,true) in
-      if !info.ok then bytes_error(info.error.code,"no such file",0) else if info.size>store.limit then bytes_error(27,"the file is larger than the storage limit",0) else fs_read(path)) else
-    let answer=storage_ask(store,"GET",name,"","") in if answer.ok && answer.status==200 then bytes_ok(answer.body) else
+      let path=concat(store.folder,"/",name) in let info=storage_stat(path) in
+      if !info.ok then BytesResult { ok=false,value="",error=info.error } else storage_file_read(path,store.limit)) else
+    let answer=storage_ask(store,"GET",storage_path(store,name),"","","",store.limit) in if answer.ok && answer.status==200 then bytes_ok(answer.body) else
     let error=storage_failure(answer) in bytes_error(error.code,error.message,0)
 ; Deleting a file that does not exist succeeds, as in S3.
 effect(fs,net,time,process) fn storage_delete(store:Storage,name:Arr u8 _) -> IntResult
   = let refused=storage_refused(store,name) in if len(refused)>0 then int_error(22,refused,0) else
-    if len(store.folder)>0 then (let gone=fs_remove(concat(store.folder,"/",name)) in if gone.ok || gone.error.code==2 then int_ok(0) else gone) else
-    let answer=storage_ask(store,"DELETE",name,"","") in if answer.ok && (answer.status==204 || answer.status==200 || answer.status==404) then int_ok(0) else
+    if len(store.folder)>0 then (
+      let path=concat(store.folder,"/",name) in let info=fs_stat(path,false) in
+      if (if info.ok then info.kind==fs_kind_directory() else storage_absent(info.error.code)) then int_ok(0) else
+      let gone=fs_remove(path) in if gone.ok || gone.error.code==2 then int_ok(0) else int_error(gone.error.code,storage_disk(gone.error.code).message,0)) else
+    let answer=storage_ask(store,"DELETE",storage_path(store,name),"","","",65536) in if answer.ok && (answer.status==204 || answer.status==200 || answer.status==404) then int_ok(0) else
     let error=storage_failure(answer) in int_error(error.code,error.message,0)
 private effect(fs,process) fn storage_folder_put(store:Storage,name:Arr u8 _,bytes:Arr u8 _) -> IntResult
-  = let path=concat(store.folder,"/",name) in
+  = if storage_unfinished(name) then int_error(22,"names that end like an unfinished file (.tmp. and 32 digits) are not allowed in a folder",0) else
+    let path=concat(store.folder,"/",name) in
     let made=loop(i=1,error=0) while error==0 && i<len(path) next(i+1,if str_byte(path,i)!=47 then 0 else
       let folder=fs_mkdir(str_slice(path,0,i)) in if folder.ok || folder.error.code==17 then 0 else folder.error.code) yield error in
-    if made!=0 then int_error(made,"the folder cannot be made",0) else fs_atomic_replace(path,bytes)
+    let saved=if made!=0 then int_error(made,"",0) else fs_atomic_replace(path,bytes) in
+    if saved.ok then int_ok(0) else int_error(saved.error.code,storage_disk(saved.error.code).message,0)
+; fs_atomic_replace writes "NAME.tmp." and 32 hexadecimal digits, then renames
+; it. A process that dies in between leaves that file, which is not listed.
+private fn storage_unfinished(name:Arr u8 n) -> bool
+  = str_equal(str_slice(name,n-37,n-32),".tmp.") && loop(i=n-32,ok=true) while ok && i<n next(i+1,let c=str_byte(name,i) in c>=48 && c<=57 || c>=97 && c<=102) yield ok
+private effect(fs) fn storage_stat(path:Arr u8 _) -> FsStat
+  = let info=fs_stat(path,true) in if info.ok && info.kind==fs_kind_file() then info else
+    let code=if info.ok || storage_absent(info.error.code) then 2 else info.error.code in info with { ok=false,error=storage_disk(code) }
+; A whole file of this computer, up to limit bytes; fs_read stops at 16 MiB.
+effect(fs) fn storage_file_read(path:Arr u8 _,limit:i64) -> BytesResult
+  = let info=storage_stat(path) in if !info.ok then BytesResult { ok=false,value="",error=info.error } else
+    if info.size>limit then bytes_error(27,"the file is larger than the storage limit",0) else
+    let opened=file_open(path,0) in if !opened.ok then BytesResult { ok=false,value="",error=storage_disk(opened.error.code) } else
+    ; file_read takes at most 64 MiB: enough for a file replaced by a larger one.
+    let spare=limit-info.size in let spare=if spare>67108864 then 67108864 else spare in
+    let bytes=if info.size==0 then file_read(opened.value,spare) else file_read_sized(opened.value,info.size,info.size+spare) in let closed=file_close(opened.value) in bytes
+
+; ---- what is stored
+
+; modified is in milliseconds since 1970. media is what the service sends with
+; the file; for a folder, and in lists, what the name stands for.
+type StorageFile = { name:Arr u8 _,size:i64,modified:i64,media:Arr u8 _ }
+type StorageInfo = { ok:bool,file:StorageFile,error:Error }
+; One file's size, time and type without its bytes; error 2 when there is none.
+effect(fs,net,time,process) fn storage_info(store:Storage,name:Arr u8 _) -> StorageInfo
+  = let none=StorageFile { name=name,size=0,modified=0,media="" } in let refused=storage_refused(store,name) in
+    if len(refused)>0 then StorageInfo { ok=false,file=none,error=Error { code=22,message=refused,position=0 } } else
+    if len(store.folder)>0 then (let info=storage_stat(concat(store.folder,"/",name)) in
+      if !info.ok then StorageInfo { ok=false,file=none,error=info.error } else
+      StorageInfo { ok=true,file=StorageFile { name=name,size=info.size,modified=info.mtime_ns/1000000,media=storage_media(name) },error=no_error() }) else
+    let answer=storage_ask(store,"HEAD",storage_path(store,name),"","","",65536) in
+    if !answer.ok || answer.status!=200 then StorageInfo { ok=false,file=none,error=storage_failure(answer) } else
+    let size=int_parse(storage_field(answer.headers,"content-length")) in
+    if !size.ok then StorageInfo { ok=false,file=none,error=Error { code=5,message="the storage service did not say how large the file is",position=0 } } else
+    StorageInfo { ok=true,file=StorageFile { name=name,size=size.value,modified=storage_date(storage_field(answer.headers,"last-modified")),media=storage_field(answer.headers,"content-type") },error=no_error() }
+private fn storage_field(borrow headers:Arr HttpHeader n,name:Arr u8 _) -> Arr u8 _
+  = loop(i=0,value="") while i<n next(i+1,check i>=0 && i<n in if str_equal(headers[i].name,name) then headers[i].value else value) yield value
+; "Wed, 21 Oct 2015 07:28:00 GMT" in milliseconds, or 0.
+private fn storage_date(text:Arr u8 n) -> i64
+  = let month=str_find("JanFebMarAprMayJunJulAugSepOctNovDec",str_slice(text,8,11)) in if n!=29 || !month.present || month.value%3!=0 then 0 else
+    let number=int_text(month.value/3+101) in
+    let time=rfc3339_parse(concat(str_slice(text,12,16),"-",str_slice(number,1,3),"-",str_slice(text,5,7),"T",str_slice(text,17,25),"Z")) in if time.ok then time.value else 0
+
+type StorageList = { ok:bool,files:Arr StorageFile _,more:Arr u8 _,error:Error }
+private fn storage_no_files() -> Arr StorageFile _ = arr(i in 0..0) StorageFile { name="",size=0,modified=0,media="" }
+private fn storage_list_failed(error:Error) -> StorageList = StorageList { ok=false,files=storage_no_files(),more="",error=error }
+; The files whose names start with prefix ("" for all), in the order of their
+; names' bytes: at most count (1 to 1000) that come after the name `after`, ""
+; for the first. more is what to pass as `after` for the next ones, "" when
+; there are none; a list can be empty and still have more.
+;
+; Names that storage_get refuses, such as the "photos/" some tools make for a
+; folder, are left out. So are symbolic links in a folder.
+effect(fs,net,time,process) fn storage_list(store:Storage,prefix:Arr u8 _,after:Arr u8 _,count:i64) -> StorageList
+  = let refused=if len(store.error)>0 then store.error else if len(prefix)>1024 || len(after)>1024 || !utf8_valid(prefix) || !utf8_valid(after) then "invalid start of a name" else
+      if count<1 || count>1000 then "a list has 1 to 1000 files" else "" in
+    if len(refused)>0 then storage_list_failed(Error { code=22,message=refused,position=0 }) else
+    if len(store.folder)>0 then (
+      let walk=storage_walk(store.folder,"",prefix,after,count+1,StorageWalk { files=storage_no_files(),error=0 }) in
+      if walk.error!=0 then storage_list_failed(storage_disk(walk.error)) else
+      if len(walk.files)<=count then StorageList { ok=true,files=walk.files,more="",error=no_error() } else
+      check count>0 in let files=arr(i in 0..count) check i>=0 && i<len(walk.files) in walk.files[i] in
+      StorageList { ok=true,files=files,more=(check count<=len(files) in files[count-1].name),error=no_error() }) else
+    ; In the order that the signature needs.
+    let query=concat("list-type=2&max-keys=",int_text(count),"&prefix=",url_encode(prefix,false),if len(after)>0 then concat("&start-after=",url_encode(after,false)) else "") in
+    let answer=storage_ask(store,"GET",concat("/",store.bucket),query,"","",16777216) in
+    if !answer.ok || answer.status!=200 then storage_list_failed(storage_failure(answer)) else
+    if !str_find(answer.body,"<ListBucketResult").present then storage_list_failed(Error { code=5,message="the storage service did not answer with a list",position=0 }) else storage_listed(answer.body)
+
+; Files of a folder in the order of their whole names: a folder's name counts
+; with its "/", so "a.txt" comes before what is in "a", as in a service.
+private type StorageWalk = { files:Arr StorageFile _,error:i64 }
+private effect(fs) fn storage_walk(borrow root:Arr u8 _,borrow place:Arr u8 _,borrow prefix:Arr u8 _,borrow after:Arr u8 _,count:i64,move walk:StorageWalk) -> StorageWalk
+  = let listed=fs_list(if len(place)==0 then root else concat(root,"/",str_slice(place,0,len(place)-1))) in
+    ; A folder that went away meanwhile, or that no file has made yet, is empty.
+    if !listed.ok then (if storage_absent(listed.error.code) then walk else walk with { error=listed.error.code }) else
+    let names=storage_entries(listed.entries,place,prefix,after) in let order=storage_order(names) in
+    loop(i=0,walk=walk) while walk.error==0 && len(walk.files)<count && i<len(order) next(i+1,
+      let name=check i>=0 && i<len(order) in (let at=order[i] in check at>=0 && at<len(names) in names[at]) in
+      if str_byte(name,len(name)-1)==47 then storage_walk(root,name,prefix,after,count,walk) else storage_walk_file(root,name,walk)) yield walk
+private effect(fs) fn storage_walk_file(borrow root:Arr u8 _,borrow name:Arr u8 _,move walk:StorageWalk) -> StorageWalk
+  = let info=fs_stat(concat(root,"/",name),false) in if !info.ok || info.kind!=fs_kind_file() then walk else
+    StorageWalk { files=push(walk.files,StorageFile { name=name,size=info.size,modified=info.mtime_ns/1000000,media=storage_media(name) }),error=walk.error }
+private fn storage_no_names() -> Arr Arr u8 _ _ = arr(i in 0..0) ""
+; The whole names in one folder that can matter, folders with a "/" at the end.
+private fn storage_entries(borrow entries:Arr FsEntry n,borrow place:Arr u8 _,borrow prefix:Arr u8 _,borrow after:Arr u8 _) -> Arr Arr u8 _ _
+  = loop(i=0,out=storage_no_names()) while i<n next(i+1,check i>=0 && i<n in
+      let name=concat(place,entries[i].name) in let kind=entries[i].kind in
+      if !storage_name_valid(name) then out else
+      if kind==fs_kind_directory() then (let name=concat(name,"/") in
+        if (str_starts(name,prefix) || str_starts(prefix,name)) && (storage_before(after,name) || str_starts(after,name)) then push(out,name) else out) else
+      if kind==fs_kind_file() && str_starts(name,prefix) && storage_before(after,name) && !storage_unfinished(name) then push(out,name) else out) yield out
+private fn storage_before(borrow a:Arr u8 n,borrow b:Arr u8 m) -> bool
+  = let at=loop(i=0) while i<n && i<m && str_byte(a,i)==str_byte(b,i) next(i+1) yield i in at<m && (at==n || str_byte(a,at)<str_byte(b,at))
+; The positions of names in the order of their bytes: a merge sort.
+private fn storage_order(borrow names:Arr Arr u8 _ n) -> Arr i64 _
+  = loop(order=arr(i in 0..n) i,width=1) while width<n next(storage_merged(names,order,width),width*2) yield order
+private type StorageMerge = { a:i64,b:i64,start:i64,out:Arr i64 _ }
+private fn storage_merged(borrow names:Arr Arr u8 _ n,borrow order:Arr i64 m,width:i64) -> Arr i64 _
+  = let done=loop(s=StorageMerge { a=0,b=width,start=0,out=arr(i in 0..0) 0 }) while s.start<m next(storage_merge_step(s,names,order,width)) yield s in done.out
+private fn storage_merge_step(move s:StorageMerge,borrow names:Arr Arr u8 _ n,borrow order:Arr i64 m,width:i64) -> StorageMerge
+  = let middle=if s.start+width<m then s.start+width else m in let end=if middle+width<m then middle+width else m in
+    let left=s.a<middle in let right=s.b<end in
+    if !left && !right then (let start=s.start+2*width in StorageMerge { a=start,b=start+width,start=start,out=s.out }) else
+    if left && (!right || !storage_before(storage_at(names,order,s.b),storage_at(names,order,s.a))) then (let at=s.a in check at>=0 && at<m in StorageMerge { a=at+1,b=s.b,start=s.start,out=push(s.out,order[at]) }) else
+    let at=s.b in check at>=0 && at<m in StorageMerge { a=s.a,b=at+1,start=s.start,out=push(s.out,order[at]) }
+private fn storage_at(borrow names:Arr Arr u8 _ n,borrow order:Arr i64 m,i:i64) -> Arr u8 _
+  = check i>=0 && i<m in let at=order[i] in check at>=0 && at<n in names[at]
+
+; The answer of ListObjectsV2.
+private fn storage_listed(borrow body:Arr u8 n) -> StorageList
+  = let read=loop(at=0,files=storage_no_files(),last="",found=true) while found
+      next(let open=str_find_from(body,"<Contents>",at) in if open.present then storage_contents_end(body,open.value) else at,
+        let open=str_find_from(body,"<Contents>",at) in if open.present then storage_listed_file(files,str_slice(body,open.value+10,storage_contents_end(body,open.value))) else files,
+        let open=str_find_from(body,"<Contents>",at) in if open.present then storage_text(storage_element(str_slice(body,open.value+10,storage_contents_end(body,open.value)),"Key")) else last,
+        str_find_from(body,"<Contents>",at).present) yield StorageList { ok=true,files=files,more=last,error=no_error() } in
+    if str_find(body,"<IsTruncated>true</IsTruncated>").present then read else read with { more="" }
+private fn storage_contents_end(borrow body:Arr u8 n,at:i64) -> i64 = let end=str_find_from(body,"</Contents>",at) in if end.present then end.value else n
+private fn storage_listed_file(move files:Arr StorageFile _,item:Arr u8 _) -> Arr StorageFile _
+  = let name=storage_text(storage_element(item,"Key")) in if !storage_name_valid(name) then files else
+    let modified=rfc3339_parse(storage_element(item,"LastModified")) in
+    push(files,StorageFile { name=name,size=int_parse(storage_element(item,"Size")).value,modified=if modified.ok then modified.value else 0,media=storage_media(name) })
+private fn storage_element(item:Arr u8 n,tag:Arr u8 _) -> Arr u8 _
+  = let open=str_find(item,concat("<",tag,">")) in let end=str_find(item,concat("</",tag,">")) in
+    if open.present && end.present then str_slice(item,open.value+len(tag)+2,end.value) else ""
+; Text of an XML element, its character references decoded.
+private fn storage_text(text:Arr u8 n) -> Arr u8 _
+  = loop(at=0,out="") while at<n next(storage_text_next(text,at),let end=storage_text_next(text,at) in
+      concat(out,if str_byte(text,at)==38 then storage_reference(str_slice(text,at+1,end-1)) else str_slice(text,at,end))) yield out
+; The end of the reference, or of the plain text, that starts at `at`.
+private fn storage_text_next(borrow text:Arr u8 n,at:i64) -> i64
+  = let found=str_find_from(text,if str_byte(text,at)==38 then ";" else "&",at) in if !found.present then n else if str_byte(text,at)==38 then found.value+1 else found.value
+private fn storage_reference(name:Arr u8 n) -> Arr u8 _
+  = if str_equal(name,"amp") then "&" else if str_equal(name,"lt") then "<" else if str_equal(name,"gt") then ">" else if str_equal(name,"quot") then "\"" else if str_equal(name,"apos") then "'" else
+    if str_byte(name,0)!=35 then "" else
+    let hex=str_byte(name,1)==120 in
+    let code=loop(i=if hex then 2 else 1,code=0) while i<n && code>=0 && code<=1114111 next(i+1,
+      let digit=http_hex(str_byte(name,i)) in if digit<0 || !hex && digit>9 then -1 else code*(if hex then 16 else 10)+digit) yield code in
+    let encoded=utf8_encode(code) in if encoded.ok then encoded.value else ""
 
 ; ---- temporary links
 

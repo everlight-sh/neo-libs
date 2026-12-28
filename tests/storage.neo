@@ -1,16 +1,25 @@
 import "../storage/src/lib.neo"
+import "../storage/src/web.neo"
 ; storage put NAME TYPE FILE | get NAME | delete NAME | link METHOD NAME SECONDS NOW |
-; check METHOD NAME EXPIRES SIGNATURE NOW, on the storage the environment names.
+; check METHOD NAME EXPIRES SIGNATURE NOW | info NAME | list PREFIX AFTER COUNT |
+; part FILENAME | answer METHOD TARGET BODY, on the storage the environment names.
 effect fn done(result:IntResult) -> unit
   = if result.ok then noop() else let shown=print_error(concat(int_text(result.error.code)," ",result.error.message,"\n")) in process_exit(1)
 fn number(text:Arr u8 _) -> i64 = int_parse(text).value
+fn line(file:StorageFile) -> Arr u8 _ = concat(int_text(file.size)," ",int_text(file.modified)," ",concat(file.media,"\t",file.name,"\n"))
 effect fn main() -> unit
   = let store=storage_open(env_get("FOLDER").value,env_get("KEY").value) in
     let store=if env_get("LIMIT").present then storage_with_limit(store,number(env_get("LIMIT").value)) else store in
     let op=cli_arg(1).value in let a=cli_arg(2).value in let b=cli_arg(3).value in
+    if str_equal(op,"part") then (let shown=print_out(storage_part(a)) in noop()) else
     if len(storage_problem(store))>0 then done(int_error(1,storage_problem(store),0))
     else if str_equal(op,"put") then done(storage_put(store,a,fs_read(cli_arg(4).value).value,b))
     else if str_equal(op,"get") then (let got=storage_get(store,a) in if got.ok then let shown=print_out(got.value) in noop() else done(int_error(got.error.code,got.error.message,0)))
     else if str_equal(op,"delete") then done(storage_delete(store,a))
     else if str_equal(op,"link") then (let shown=print_out(storage_link(store,a,b,number(cli_arg(4).value),number(cli_arg(5).value))) in noop())
+    else if str_equal(op,"info") then (let info=storage_info(store,a) in if info.ok then let shown=print_out(line(info.file)) in noop() else done(int_error(info.error.code,info.error.message,0)))
+    else if str_equal(op,"list") then (let list=storage_list(store,a,b,number(cli_arg(4).value)) in if !list.ok then done(int_error(list.error.code,list.error.message,0)) else
+      let shown=print_out(concat(str_concat_parts(arr(i in 0..len(list.files)) line(list.files[i])),"more\t",list.more)) in noop())
+    else if str_equal(op,"answer") then (let request=web_request(concat(a," ",b," HTTP/1.1\r\nHost: x\r\n\r\n",cli_arg(4).value),0) in
+      let shown=print_out(web_encode(storage_answer(store,request),str_equal(a,"HEAD"))) in noop())
     else let shown=print_out(if storage_link_valid(store,a,b,cli_arg(4).value,cli_arg(5).value,number(cli_arg(6).value)) then "yes" else "no") in noop()

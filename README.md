@@ -34,7 +34,9 @@ is experimental and has not had an independent security audit.
 
 ## Packages
 
-All packages are independently versioned source packages, currently `0.1.0`.
+All packages are independently versioned source packages, currently `0.1.0`,
+except `storage`, which is `0.3.0`: it is also an extension that
+`neo add storage` installs, and needs Neo 0.3.0.
 
 | Package | Implemented profile | Main limitations |
 |---|---|---|
@@ -51,6 +53,7 @@ All packages are independently versioned source packages, currently `0.1.0`.
 | [`postgres`](postgres/README.md) | v3 wire, SCRAM-SHA-256, text or binary Bind parameters, bounded COPY IN/OUT and pool bookkeeping | Caller owns TCP/TLS and binary encodings. Text query results only |
 | [`redis`](redis/README.md) | RESP2/RESP3 commands, pipelines, subscriptions, bounded idle pool, hash slots, MOVED/ASK and Sentinel helpers | Caller manages connection, routing, retries and failover |
 | [`sqlite`](sqlite/README.md) | Table and rowid reads, whole-file writes, cooperative transactions and captured WAL snapshot reads | No SQL engine, indexed writes, incremental updates, live WAL or native SQLite writer coordination |
+| [`storage`](storage/README.md) | Files in a folder or an S3-compatible service: save, read, list, delete, temporary links, answers for uploads; Neo's `storage` extension with its command | Files whole in memory, no multipart uploads or ranges; Amazon S3 itself untested |
 | [`jwt`](jwt/README.md) | Native RS256/JWKS signature and OIDC code-flow ID-token validation | RSA 2048–4096/e65537 only; no signing, discovery or encrypted JWT |
 | [`oauth2`](oauth2/README.md) | Authorization code, PKCE S256, bound state, OIDC ID token and userinfo, same-origin discovery and token refresh | Caller owns trusted HTTPS transport, credential storage and provider integration |
 | `audio` | PCM16 and G.711 μ-law/A-law, G.722 at 64 kbit/s (bit-exact with a Go reference), resampling between 8, 16, 24 and 48 kHz, frame voice detection, duration/rate and voiced-sample checks, fixed mono Opus SILK and [streaming MP3](docs/MP3.md) with mono, stereo, CBR and VBR | Only the profiles in [the codec notes](docs/NEXT.md) |
