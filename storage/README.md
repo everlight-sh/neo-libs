@@ -305,5 +305,5 @@ with a session token, and addresses with the bucket in the host name.
 `tests/test_storage.py` in neo-libs uses a small service that checks signatures
 with its own code, which Bun's S3 client passes too. `tests/storage_example.py`
 builds and tries the application above. `tests/storage_service.py` runs against a
-real service named by the same variables; version 0.1.0 passed it with Garage
-1.0.1 and SeaweedFS. Amazon S3 and Cloudflare R2 themselves have not been tried.
+real service named by the same variables; it passes with Garage 1.0.1, and
+version 0.1.0 passed with SeaweedFS. Amazon S3 and Cloudflare R2 themselves have not been tried.
