@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "packages": {
+    "storage@0.3.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "storage",
+      "path": ".",
+      "sha256": null,
+      "version": "0.3.0"
+    }
+  },
+  "root": "storage@0.3.0"
+}

@@ -1,0 +1,10 @@
+[package]
+name = "storage"
+version = "0.3.0"
+entry = "src/lib.neo"
+
+[command]
+name = "storage"
+entry = "cli/main.neo"
+opt-level = 0
+files = ["cli", "src", "README.md", "LICENSE"]

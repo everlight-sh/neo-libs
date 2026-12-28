@@ -1,0 +1,35 @@
+import "std:http_server"
+import "std:url"
+import "lib.neo"
+
+; Answering web requests with stored files. An uploaded file is not to be
+; trusted: a page or a drawing (SVG) in it could act as the application in the
+; browser of whoever opens it. So only pictures, PDF, plain text, sound and
+; video open in the browser; everything else is downloaded, under its own name.
+
+; The bytes of name as a response, or 404. The application decides first who
+; may read the file.
+effect(fs,net,time,process) fn storage_reply(store:Storage,name:Arr u8 _) -> WebResponse
+  = let file=storage_get(store,name) in if file.ok then storage_response(name,file.value) else
+    if file.error.code==2 || file.error.code==22 then web_reply(404,"Not found","text/plain; charset=utf-8") else
+    web_reply(502,"The file is unavailable.","text/plain; charset=utf-8")
+fn storage_response(name:Arr u8 _,bytes:Arr u8 _) -> WebResponse
+  = let media=storage_media(name) in let open=storage_opens(media) in
+    let from=loop(i=len(name)) while i>0 && str_byte(name,i-1)!=47 next(i-1) yield i in
+    let file=concat("; filename*=UTF-8''",url_encode(str_slice(name,from,len(name)),false)) in
+    let reply=web_with_header(web_reply(200,bytes,if open then media else "application/octet-stream"),"Content-Disposition",concat(if open then "inline" else "attachment",file)) in
+    ; The browsers' PDF viewers do not work in a sandbox.
+    if str_equal(media,"application/pdf") then reply else web_with_header(reply,"Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; sandbox")
+private fn storage_opens(media:Arr u8 _) -> bool
+  = str_starts(media,"image/") && !str_starts(media,"image/svg") || str_starts(media,"audio/") || str_starts(media,"video/") || str_starts(media,"text/plain") || str_equal(media,"application/pdf")
+; Answers a link that storage_link made for a folder, at "/files/": GET sends
+; the file and PUT saves the body, if the route allows it. A link that is wrong
+; or has run out gets 403.
+effect(fs,net,time,process) fn storage_answer(store:Storage,request:WebRequest) -> WebResponse
+  = let method=if str_equal(request.method,"HEAD") then "GET" else request.method in
+    let name=web_path_decode(if str_starts(request.path,"/files/") then str_slice(request.path,7,len(request.path)) else "") in
+    let expires=web_query_get(request.query,"expires") in let signature=web_query_get(request.query,"signature") in
+    if !name.present || !storage_link_valid(store,method,name.value,expires.value,signature.value,time_unix_ms().value) then web_reply(403,"This link is not valid, or no longer.","text/plain; charset=utf-8") else
+    if str_equal(method,"GET") then storage_reply(store,name.value) else
+    let saved=storage_put(store,name.value,request.body,"") in if saved.ok then web_reply(204,"","text/plain") else
+    if saved.error.code==27 then web_reply(413,"The file is too large.","text/plain; charset=utf-8") else web_reply(502,"The file could not be saved.","text/plain; charset=utf-8")
